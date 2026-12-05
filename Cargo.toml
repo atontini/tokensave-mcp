@@ -1,0 +1,60 @@
+[package]
+name = "tokensave-mcp"
+# Versioned independently of the `tokensave` CLI and of `tokensave-core`.
+# While the API is unstable, releases are 0.x and a minor bump may break it.
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95.0"
+description = "MCP server, agent hooks and project registry shared by the TokenSave CLI and native agent plugins"
+license = "MIT"
+repository = "https://github.com/tokensave-dev/tokensave-mcp"
+readme = "README.md"
+keywords = ["mcp", "code-intelligence", "knowledge-graph", "tokensave"]
+categories = ["development-tools"]
+
+[features]
+# Test-only server constructors and an in-memory transport, used by the
+# integration tests of the hosts.
+test-transport = []
+
+[lib]
+name = "tokensave_mcp"
+
+[dependencies]
+# Language features are selected by the final binary (the CLI or a plugin),
+# which forwards them to tokensave-core.
+tokensave-core = { version = "=0.1.3", default-features = false }
+# Only the local-file engine (`core`); see the CLI manifest for #960.
+libsql = { version = "0.10.0", default-features = false, features = ["core"] }
+tree-sitter = "0.26"
+dekobon-tree-sitter-groovy = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "1"
+yaml-rust2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+sha2 = "0.11"
+hex = "0.4"
+glob = "0.3"
+rayon = "1"
+gix = { version = "0.91", default-features = false, features = ["revision", "blob-diff", "sha1"] }
+tempfile = "3"
+# Opt-in filesystem watcher for `serve` (#937).
+notify = "8"
+
+[target.'cfg(target_os = "freebsd")'.dependencies]
+kqueue = "1.2"
+libc = "0.2"
+mio = { version = "1", features = ["os-ext"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+regex = "1"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
+incremental = false
