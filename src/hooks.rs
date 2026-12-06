@@ -928,7 +928,7 @@ fn evaluate_grep_tool_input_inner(parsed: &Value, env: &HookEnv) -> Option<Strin
     let found = check_grep_pattern("Grep", pattern, env, |symbol| {
         keyword_search(symbol, path, &[glob], ty)
     })?;
-    Some(redirect_message("Grep", pattern, &found))
+    Some(redirect_message("Grep", pattern, &found, env))
 }
 
 /// Inspect a `Bash` tool command. Returns `Some(reason)` to redirect.
@@ -1458,7 +1458,7 @@ fn evaluate_bash_segment(command: &str, env: &HookEnv) -> Option<String> {
                 .skip(1)
                 .any(|target| keyword_search(symbol, target, &globs, ty))
     })?;
-    Some(redirect_message("Bash grep", &inv.pattern, &found))
+    Some(redirect_message("Bash grep", &inv.pattern, &found, env))
 }
 
 /// Inspect a `Bash` `find`/`fd` command. Returns `Some(reason)` to redirect.
@@ -1534,7 +1534,11 @@ fn evaluate_find_command(command: &str, env: &HookEnv) -> Option<String> {
         return None;
     }
 
-    Some(files_redirect_message("Bash find", &inv.globs.join(", ")))
+    Some(files_redirect_message(
+        "Bash find",
+        &inv.globs.join(", "),
+        env,
+    ))
 }
 
 /// Offline verdict on a recorded `Bash` command, for `tokensave discover`
@@ -1797,14 +1801,26 @@ fn evaluate_glob_tool_input(parsed: &Value, env: &HookEnv) -> Option<String> {
     if !target_looks_like_code(path, &[], "", env) {
         return None;
     }
-    Some(files_redirect_message("Glob", pattern))
+    Some(files_redirect_message("Glob", pattern, env))
+}
+
+/// The project a redirect names as `graph_root` (#1352): the hook's own
+/// project, found from the session's current directory. The MCP server keeps
+/// the project it started in, so after the session moves into another indexed
+/// project a call without `graph_root` would search the wrong graph.
+fn redirect_graph_root(env: &HookEnv) -> Option<String> {
+    let root = env.project_root.as_deref()?.canonicalize().ok()?;
+    root.to_str().map(str::to_owned)
 }
 
 /// Redirect text for path-shaped discovery, which `tokensave_files` answers.
-fn files_redirect_message(tool_label: &str, pattern: &str) -> String {
+fn files_redirect_message(tool_label: &str, pattern: &str, env: &HookEnv) -> String {
+    let graph_root = redirect_graph_root(env)
+        .map(|root| format!(", graph_root={}", serde_json::Value::String(root)))
+        .unwrap_or_default();
     format!(
         "STOP: This {tool_label} searches a tokensave-indexed project for files matching \
-         `{pattern}`. Use tokensave_files(pattern=\"{pattern}\") instead — it answers from the \
+         `{pattern}`. Use tokensave_files(pattern=\"{pattern}\"{graph_root}) instead — it answers from the \
          index, honors the project's ignore rules, and covers non-code artifacts (specs, \
          schemas, fixtures) as well as source. To override for this one search only, \
          prefix this command with TOKENSAVE_DISABLE_GREP_HOOK=1; never add it to other \
@@ -1819,8 +1835,16 @@ struct SymbolMatch<'a> {
     symbol: &'a str,
 }
 
-fn redirect_message(tool_label: &str, pattern: &str, found: &SymbolMatch<'_>) -> String {
-    let definitions = serde_json::json!({ "query": found.symbol });
+fn redirect_message(
+    tool_label: &str,
+    pattern: &str,
+    found: &SymbolMatch<'_>,
+    env: &HookEnv,
+) -> String {
+    let mut definitions = serde_json::json!({ "query": found.symbol });
+    if let Some(root) = redirect_graph_root(env) {
+        definitions["graph_root"] = serde_json::Value::String(root);
+    }
     format!(
         "STOP: This {tool_label} targets indexed code and the pattern `{pattern}` looks \
          like a symbol search. Use tokensave_search {definitions} for indexed definitions. \
