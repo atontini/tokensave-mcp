@@ -1,0 +1,10 @@
+[env]
+# Every process cargo starts (test binaries, the children they spawn, build
+# scripts and rustc) gets a disposable home under target/, so `cargo test`
+# never writes the developer's real home. The MCP handlers open the global
+# registry (`~/.tokensave/global.db`), and tokensave-core's indexing records
+# memory samples in `~/.tokensave/memory.mmap`. Both resolve the home from
+# HOME (USERPROFILE on Windows). `force = true` overrides the inherited value.
+# `home_isolation_tests` in src/lib.rs fails if this sandbox is not in effect.
+HOME = { value = "target/test-home", relative = true, force = true }
+USERPROFILE = { value = "target/test-home", relative = true, force = true }

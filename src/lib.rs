@@ -102,3 +102,41 @@ pub mod vulnerability;
 pub fn index_needs_rebuild(last_indexed_version: &str, schema_outdated: bool) -> bool {
     schema_outdated || host::parse_version(last_indexed_version).is_none()
 }
+
+/// Guards the sandbox home that `.cargo/config.toml` gives every test process.
+///
+/// The suite opens the global registry and tokensave-core records memory
+/// samples under the home directory, so a run outside the sandbox writes the
+/// developer's real `~/.tokensave/`. This test fails instead.
+#[cfg(test)]
+mod home_isolation_tests {
+    use std::path::{Path, PathBuf};
+
+    fn sandbox_home() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-home")
+    }
+
+    #[test]
+    fn test_run_uses_the_sandbox_home() {
+        let sandbox = sandbox_home();
+        for var in ["HOME", "USERPROFILE"] {
+            let value = std::env::var_os(var).map(PathBuf::from);
+            assert_eq!(
+                value.as_deref(),
+                Some(sandbox.as_path()),
+                "{var} must point at the sandbox home set in .cargo/config.toml; \
+                 run the tests with cargo from this repository",
+            );
+        }
+        assert_eq!(crate::host::home_dir().as_deref(), Some(sandbox.as_path()));
+        let global_db = crate::global_db::global_db_path();
+        assert!(
+            global_db
+                .as_deref()
+                .is_some_and(|path| path.starts_with(&sandbox)),
+            "global registry resolves outside the sandbox: {global_db:?}",
+        );
+    }
+}
