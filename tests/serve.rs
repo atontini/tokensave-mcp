@@ -1,0 +1,380 @@
+//! End-to-end tests of [`tokensave_mcp::serve::run`] over real stdio.
+//!
+//! `serve::run` reads the process's stdin and writes its stdout, so each test
+//! starts this test binary again as a child that runs only [`serve_child`].
+//! The child serves on its own pipes, with its own working directory and its
+//! own temporary home (set through `Command::env`), so the global database it
+//! reads is the one the test prepared. libtest also prints a few lines to the
+//! child's stdout; [`response`] skips everything that is not JSON-RPC.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokensave_mcp::serve::{self, DefaultServeHost, ServeHost, ServeOptions};
+
+/// Set in a child to make [`serve_child`] serve instead of returning.
+const CHILD_ENV: &str = "TOKENSAVE_MCP_TEST_SERVE_CHILD";
+/// Optional explicit project path for the child (`ServeOptions::path`).
+const CHILD_PATH_ENV: &str = "TOKENSAVE_MCP_TEST_SERVE_PATH";
+/// Makes the child use [`ReportingHost`] instead of the default host.
+const CHILD_REPORTING_HOST_ENV: &str = "TOKENSAVE_MCP_TEST_SERVE_REPORTING_HOST";
+/// Written to stderr by [`ReportingHost::on_project_opened`].
+const OPENED_MARKER: &str = "test host: project opened at";
+const NO_DEFAULT_PROJECT: &str = "serving with no default project";
+/// Upper bound for one server run; indexing happens before the spawn.
+const RUN_TIMEOUT: Duration = Duration::from_secs(120);
+const FIXTURE_SYMBOL: &str = "serve_fixture_marker";
+
+/// Reports [`ServeHost::on_project_opened`] on stderr, keeping the default
+/// `open_implicit`.
+struct ReportingHost;
+
+impl ServeHost for ReportingHost {
+    fn on_project_opened(&self, project_root: &Path) {
+        eprintln!("{OPENED_MARKER} {}", project_root.display());
+    }
+}
+
+/// The server process. A no-op unless a test started this binary as a child.
+#[test]
+fn serve_child() {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        return;
+    }
+    let options = ServeOptions {
+        path: std::env::var(CHILD_PATH_ENV).ok(),
+        ..ServeOptions::default()
+    };
+    let host: &dyn ServeHost = if std::env::var_os(CHILD_REPORTING_HOST_ENV).is_some() {
+        &ReportingHost
+    } else {
+        &DefaultServeHost
+    };
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let code = match runtime.block_on(serve::run(options, host)) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("serve failed: {error}");
+            1
+        }
+    };
+    // As `serve::run` documents: never drop the runtime, exit instead.
+    std::mem::forget(runtime);
+    std::process::exit(code);
+}
+
+/// This test binary, started as a server child.
+fn server(cwd: &Path, home: &Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().expect("test binary"));
+    command
+        .args(["serve_child", "--exact", "--nocapture", "--test-threads=1"])
+        .current_dir(cwd)
+        .env(CHILD_ENV, "1")
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("APPDATA", home)
+        .env("LOCALAPPDATA", home)
+        .env_remove(serve::DISABLE_ENV)
+        .env_remove(serve::LEGACY_DISABLE_ENV)
+        .env_remove(CHILD_PATH_ENV)
+        .env_remove(CHILD_REPORTING_HOST_ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+struct Output {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+/// Writes `input`, closes stdin and waits, failing the test on a hang.
+fn run(mut command: Command, input: &str) -> Output {
+    let mut child = command.spawn().expect("spawn server child");
+    let stdout = drain(child.stdout.take().expect("stdout"));
+    let stderr = drain(child.stderr.take().expect("stderr"));
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("write stdin");
+    let status = wait_with_timeout(&mut child);
+    Output {
+        status,
+        stdout: stdout.join().expect("stdout reader"),
+        stderr: stderr.join().expect("stderr reader"),
+    }
+}
+
+fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        pipe.read_to_string(&mut text).expect("read child output");
+        text
+    })
+}
+
+fn wait_with_timeout(child: &mut Child) -> ExitStatus {
+    let deadline = Instant::now() + RUN_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            return status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the server did not exit within {RUN_TIMEOUT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// An MCP session: `initialize` with `roots`, then `requests`, then EOF.
+fn session(roots: &[&Path], requests: &[Value]) -> String {
+    let roots: Vec<Value> = roots
+        .iter()
+        .map(|root| json!({"uri": file_uri(root), "name": "root"}))
+        .collect();
+    let mut lines = vec![
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "tokensave-mcp-serve-test", "version": "0"},
+            "roots": roots,
+        }}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    ];
+    lines.extend_from_slice(requests);
+    lines.iter().map(|line| format!("{line}\n")).collect()
+}
+
+fn file_uri(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    if path.starts_with('/') {
+        format!("file://{path}")
+    } else {
+        format!("file:///{path}")
+    }
+}
+
+fn search_fixture() -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "tokensave_search", "arguments": {"query": FIXTURE_SYMBOL}}})
+}
+
+/// The JSON-RPC response with `id`, from the server's stdout. libtest's
+/// `test serve_child ... ` has no newline, so the first message shares its
+/// line; each line is read from its first `{`.
+fn response(stdout: &str, id: u64) -> Value {
+    stdout
+        .lines()
+        .filter_map(|line| line.find('{').map(|start| &line[start..]))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|message| message["id"] == json!(id))
+        .unwrap_or_else(|| panic!("no response with id {id} in:\n{stdout}"))
+}
+
+/// Asserts that the search reached the fixture project's index.
+fn assert_served_the_fixture(output: &Output) {
+    assert!(output.status.success(), "serve failed: {}", output.stderr);
+    assert!(
+        !output.stderr.contains(NO_DEFAULT_PROJECT),
+        "stderr: {}",
+        output.stderr
+    );
+    assert!(response(&output.stdout, 0)["result"]["serverInfo"].is_object());
+    let result = response(&output.stdout, 1);
+    assert!(
+        result.to_string().contains(FIXTURE_SYMBOL),
+        "search did not find the fixture symbol: {result}"
+    );
+}
+
+/// A small Rust project in `dir`, indexed.
+fn index_project(dir: &Path) {
+    std::fs::create_dir_all(dir.join("src")).expect("src dir");
+    std::fs::write(
+        dir.join("src").join("lib.rs"),
+        format!("pub fn {FIXTURE_SYMBOL}() -> u32 {{ 42 }}\n"),
+    )
+    .expect("write fixture");
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    runtime.block_on(async {
+        let cg = tokensave_mcp::tokensave::TokenSave::init(dir)
+            .await
+            .expect("init fixture index");
+        cg.index_all().await.expect("index fixture");
+    });
+}
+
+fn indexed_project() -> TempDir {
+    let project = tempfile::tempdir().expect("project dir");
+    index_project(project.path());
+    project
+}
+
+/// Registers `projects` in the global database of the child home `home`.
+fn register(home: &Path, projects: &[&Path]) {
+    let db = tokensave_mcp::config::get_global_tokensave_dir(home).join("global.db");
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    runtime.block_on(async {
+        let gdb = tokensave_mcp::global_db::GlobalDb::open_at(&db)
+            .await
+            .expect("open the child's global database");
+        for project in projects {
+            gdb.upsert(project, 0).await;
+        }
+    });
+}
+
+fn git(cwd: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .current_dir(cwd)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run git");
+    assert!(status.success(), "git {args:?} failed");
+}
+
+#[test]
+fn without_any_project_it_serves_with_no_default_project() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let home = tempfile::tempdir().expect("home");
+    let input = session(
+        &[],
+        &[json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})],
+    );
+    let output = run(server(cwd.path(), home.path()), &input);
+
+    assert!(output.status.success(), "serve failed: {}", output.stderr);
+    assert!(
+        output.stderr.contains(NO_DEFAULT_PROJECT),
+        "stderr: {}",
+        output.stderr
+    );
+    let tools = &response(&output.stdout, 1)["result"]["tools"];
+    assert!(
+        tools.as_array().is_some_and(|tools| !tools.is_empty()),
+        "tools/list: {tools}"
+    );
+    assert!(
+        !tokensave_mcp::config::get_tokensave_dir(cwd.path()).exists(),
+        "the default host must never initialize a repository"
+    );
+}
+
+#[test]
+fn it_serves_the_project_that_owns_the_working_directory() {
+    let project = indexed_project();
+    let home = tempfile::tempdir().expect("home");
+    let mut command = server(&project.path().join("src"), home.path());
+    command.env(CHILD_REPORTING_HOST_ENV, "1");
+    let output = run(command, &session(&[], &[search_fixture()]));
+
+    assert_served_the_fixture(&output);
+    assert!(
+        output.stderr.contains(OPENED_MARKER),
+        "the host was not told about the opened project: {}",
+        output.stderr
+    );
+}
+
+#[test]
+fn it_falls_back_to_the_registered_project() {
+    let project = indexed_project();
+    let cwd = tempfile::tempdir().expect("cwd");
+    let home = tempfile::tempdir().expect("home");
+    register(home.path(), &[project.path()]);
+    let output = run(
+        server(cwd.path(), home.path()),
+        &session(&[], &[search_fixture()]),
+    );
+
+    assert_served_the_fixture(&output);
+}
+
+#[test]
+fn it_falls_back_to_the_mcp_roots_and_still_answers_initialize() {
+    let project = indexed_project();
+    let cwd = tempfile::tempdir().expect("cwd");
+    let home = tempfile::tempdir().expect("home");
+    let output = run(
+        server(cwd.path(), home.path()),
+        &session(&[&project.path().join("src")], &[search_fixture()]),
+    );
+
+    // `assert_served_the_fixture` also checks the reply to the peeked
+    // `initialize` line.
+    assert_served_the_fixture(&output);
+}
+
+#[test]
+fn a_linked_worktree_outside_the_main_checkout_borrows_its_index() {
+    let parent = tempfile::tempdir().expect("parent dir");
+    let main: PathBuf = parent.path().join("main");
+    std::fs::create_dir_all(&main).expect("main dir");
+    git(&main, &["init", "-q"]);
+    index_project(&main);
+    git(&main, &["add", "src"]);
+    git(&main, &["commit", "-q", "-m", "fixture"]);
+    let linked = parent.path().join("linked");
+    git(
+        &main,
+        &["worktree", "add", "-q", &linked.to_string_lossy(), "HEAD"],
+    );
+    let home = tempfile::tempdir().expect("home");
+    let output = run(
+        server(&linked.join("src"), home.path()),
+        &session(&[], &[search_fixture()]),
+    );
+
+    assert_served_the_fixture(&output);
+}
+
+#[test]
+fn an_explicit_path_without_an_index_gets_no_fallback() {
+    let project = indexed_project();
+    let empty = tempfile::tempdir().expect("explicit path");
+    let home = tempfile::tempdir().expect("home");
+    register(home.path(), &[project.path()]);
+    let mut command = server(project.path(), home.path());
+    command.env(CHILD_PATH_ENV, empty.path());
+    let output = run(command, &session(&[], &[]));
+
+    assert!(output.status.success(), "serve failed: {}", output.stderr);
+    assert!(
+        output.stderr.contains(NO_DEFAULT_PROJECT),
+        "stderr: {}",
+        output.stderr
+    );
+}
+
+#[test]
+fn the_disable_variable_stops_serve_before_it_answers() {
+    let project = indexed_project();
+    let home = tempfile::tempdir().expect("home");
+    let mut command = server(project.path(), home.path());
+    command.env(serve::DISABLE_ENV, "true");
+    let output = run(command, &session(&[], &[search_fixture()]));
+
+    assert!(output.status.success(), "serve failed: {}", output.stderr);
+    assert!(
+        !output.stdout.contains("\"jsonrpc\""),
+        "stdout: {}",
+        output.stdout
+    );
+}
