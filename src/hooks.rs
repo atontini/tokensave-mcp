@@ -3703,3 +3703,81 @@ mod project_root_target_tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used, reason = "test assertions")]
+mod redirect_graph_root_tests {
+    use super::{files_redirect_message, redirect_message, HookEnv, PatternShape, SymbolMatch};
+    use std::path::PathBuf;
+
+    /// Any existing directory works as the hook's project; nothing is written.
+    fn project_env() -> (HookEnv, String) {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let canonical = root.canonicalize().expect("canonical manifest dir");
+        let env = HookEnv {
+            in_tokensave_project: true,
+            project_root: Some(root),
+            ..HookEnv::default()
+        };
+        (env, canonical.to_str().expect("utf-8 path").to_owned())
+    }
+
+    /// The JSON arguments of the `tokensave_search` call a redirect suggests.
+    fn suggested_search(message: &str) -> serde_json::Value {
+        let args = message
+            .split_once("tokensave_search ")
+            .expect("search call")
+            .1
+            .split_once(" for indexed definitions")
+            .expect("end of search call")
+            .0;
+        serde_json::from_str(args).expect("search args")
+    }
+
+    const FOUND: SymbolMatch<'static> = SymbolMatch {
+        shape: PatternShape::BareSymbol,
+        symbol: "handle_request",
+    };
+
+    #[test]
+    fn symbol_redirect_names_the_hook_project() {
+        // #1352: the MCP server keeps the project it started in, so a call
+        // without `graph_root` after the session moved into another project
+        // searched the wrong graph and the next grep was blocked again.
+        let (env, root) = project_env();
+        let args = suggested_search(&redirect_message("Grep", "handle_request", &FOUND, &env));
+        assert_eq!(args["query"], "handle_request");
+        assert_eq!(args["graph_root"], root.as_str());
+    }
+
+    #[test]
+    fn symbol_redirect_without_a_project_omits_graph_root() {
+        let env = HookEnv {
+            in_tokensave_project: true,
+            ..HookEnv::default()
+        };
+        let args = suggested_search(&redirect_message("Grep", "handle_request", &FOUND, &env));
+        assert_eq!(args, serde_json::json!({ "query": "handle_request" }));
+    }
+
+    #[test]
+    fn files_redirect_names_the_hook_project() {
+        let (env, root) = project_env();
+        let message = files_redirect_message("Glob", "**/*.rs", &env);
+        let expected = format!(
+            "tokensave_files(pattern=\"**/*.rs\", graph_root={})",
+            serde_json::Value::String(root)
+        );
+        assert!(message.contains(&expected), "{message}");
+    }
+
+    #[test]
+    fn files_redirect_without_a_project_is_unchanged() {
+        let env = HookEnv::default();
+        let message = files_redirect_message("Glob", "**/*.rs", &env);
+        assert!(
+            message.contains("tokensave_files(pattern=\"**/*.rs\") instead"),
+            "{message}"
+        );
+    }
+}

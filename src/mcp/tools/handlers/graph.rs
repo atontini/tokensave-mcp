@@ -97,8 +97,11 @@ pub(super) async fn handle_search(
             .get("format")
             .and_then(Value::as_str)
             .is_none_or(|f| f == "text");
+        // A call without `graph_root` searched this server's start project,
+        // which is not the agent's project once the session has moved (#1352).
+        let searched = args.get("graph_root").is_none().then(|| cg.project_root());
         if let (Ok(output), true) = (&mut result, text_format) {
-            append_fallback_note(output, outcome);
+            append_fallback_note(output, outcome, searched);
         }
     }
     result
@@ -185,15 +188,39 @@ fn fallback_reason(outcome: crate::search_fallback::SearchOutcome) -> &'static s
 
 /// Tell the agent the native search it now needs is allowed, and that the
 /// allowance covers this query only.
-fn append_fallback_note(output: &mut ToolResult, outcome: crate::search_fallback::SearchOutcome) {
-    let why = fallback_reason(outcome);
+fn append_fallback_note(
+    output: &mut ToolResult,
+    outcome: crate::search_fallback::SearchOutcome,
+    searched: Option<&Path>,
+) {
     if let Some(text) = output.value["content"][0]["text"].as_str() {
-        let note = format!(
-            "{text}\nfallback: tokensave {why}. One native grep/rg for this same query is \
-             allowed; use tokensave again for the next, unrelated search.\n"
-        );
+        let note = format!("{text}\n{}", fallback_note(outcome, searched));
         output.value["content"][0]["text"] = json!(note);
     }
+}
+
+/// The fallback note for one search. `searched` is the project a call without
+/// `graph_root` searched: an empty result there may only mean that the agent
+/// works in another indexed project, so the note names it (#1352).
+fn fallback_note(
+    outcome: crate::search_fallback::SearchOutcome,
+    searched: Option<&Path>,
+) -> String {
+    let why = fallback_reason(outcome);
+    let mut note = format!(
+        "fallback: tokensave {why}. One native grep/rg for this same query is allowed; use \
+         tokensave again for the next, unrelated search.\n"
+    );
+    if let (crate::search_fallback::SearchOutcome::Empty, Some(root)) = (outcome, searched) {
+        // Writing to a `String` cannot fail.
+        let _ = writeln!(
+            note,
+            "searched: {} (this server's project). If you are working in another indexed \
+             project, repeat the search with graph_root set to that project's root.",
+            root.display()
+        );
+    }
+    note
 }
 
 /// The per-query fallback notes of a batch (#1336), one line per query that
@@ -3013,8 +3040,9 @@ mod context_argument_tests {
 
 #[cfg(test)]
 mod batch_fallback_tests {
-    use super::batch_fallback_notes;
+    use super::{batch_fallback_notes, fallback_note};
     use crate::search_fallback::SearchOutcome;
+    use std::path::Path;
 
     #[test]
     fn notes_name_each_query_and_its_reason() {
@@ -3035,5 +3063,29 @@ mod batch_fallback_tests {
         );
         assert!(notes.contains("query \"d\", tokensave failed"), "{notes}");
         assert!(notes.ends_with("Use tokensave again for every other query.\n"));
+    }
+
+    #[test]
+    fn empty_search_without_graph_root_names_the_searched_project() {
+        // #1352: after the session moved into another indexed project, an empty
+        // result from the server's start project read as "not defined".
+        let note = fallback_note(SearchOutcome::Empty, Some(Path::new("/work/start")));
+        assert!(
+            note.starts_with("fallback: tokensave found no match"),
+            "{note}"
+        );
+        assert!(
+            note.contains("searched: /work/start (this server's project)"),
+            "{note}"
+        );
+        assert!(note.contains("graph_root"), "{note}");
+    }
+
+    #[test]
+    fn other_notes_do_not_name_a_project() {
+        let start = Some(Path::new("/work/start"));
+        assert!(!fallback_note(SearchOutcome::Empty, None).contains("searched:"));
+        assert!(!fallback_note(SearchOutcome::Unsupported, start).contains("searched:"));
+        assert!(!fallback_note(SearchOutcome::TransientError, start).contains("searched:"));
     }
 }
