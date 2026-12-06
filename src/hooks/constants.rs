@@ -292,3 +292,20 @@ pub(super) const CODEX_CLAIM_TTL: std::time::Duration = std::time::Duration::fro
 /// Most claim-directory entries one hook call examines while removing expired
 /// claims.
 pub(super) const CODEX_CLAIM_SWEEP_LIMIT: usize = 64;
+
+/// The inline variable that turns the search guardrail off for one command.
+pub(super) const DISABLE_GREP_HOOK_ENV: &str = "TOKENSAVE_DISABLE_GREP_HOOK";
+
+/// Command names the search guardrail can act on (#1338). The inline opt-out
+/// has no effect on a command that runs none of them.
+pub(super) const GUARDED_SEARCH_COMMANDS: &[&str] = &[
+    "grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack", "find", "fd",
+];
+
+/// Advice for an inline opt-out on a command the guardrail never intercepts
+/// (#1338). It does not block the command.
+pub(super) const MISPLACED_OPT_OUT_ADVICE: &str = "TOKENSAVE_DISABLE_GREP_HOOK=1 has no \
+effect here: this command runs no grep, rg, git grep or find, and tokensave never intercepts \
+it. Leave the prefix off commands such as ls, git log or test runners. Use it only to rerun a \
+grep, rg or git grep search that tokensave redirected; for logs, docs or config, name the file \
+type instead (for example --include='*.md').";
