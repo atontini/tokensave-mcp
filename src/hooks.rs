@@ -435,7 +435,8 @@ fn evaluate_pre_tool_use_event(
         if let Some(reason) = evaluate_find_command(command, &env) {
             return build_block_message(&reason);
         }
-        let advice = bash_search_advice(command, &env);
+        let advice =
+            bash_search_advice(command, &env).or_else(|| misplaced_opt_out_advice(command, &env));
         crate::debug_log::event(
             crate::debug_log::Level::Debug,
             "hook",
@@ -483,12 +484,18 @@ fn evaluate_pre_tool_use_event(
             Some("Bash" | "shell_command")
         )
     {
+        let command = tool_input.get("command").and_then(Value::as_str);
+        // The inline `NAME=value command` form is POSIX shell syntax, so this
+        // note applies whatever the shell; it never blocks (#1338).
+        if let Some(advice) = command.and_then(|command| misplaced_opt_out_advice(command, &env)) {
+            return advice;
+        }
         let shell = tool_input.get("shell").and_then(Value::as_str);
         if !shell.map_or(cfg!(windows), powershell::is_shell) {
             powershell::log_skip(powershell::Skip::ShellNotPowerShell);
             return String::new();
         }
-        let Some(command) = tool_input.get("command").and_then(Value::as_str) else {
+        let Some(command) = command else {
             powershell::log_skip(powershell::Skip::CommandNotString);
             return String::new();
         };
@@ -1184,6 +1191,57 @@ fn bash_search_advice(command: &str, env: &HookEnv) -> Option<String> {
     Some(build_search_advice(&advice))
 }
 
+/// Non-blocking advice for an inline `TOKENSAVE_DISABLE_GREP_HOOK=<truthy>` on
+/// a command that runs no search the guardrail could intercept (#1338).
+///
+/// Agents that have seen the opt-out in redirect text tend to put it on every
+/// command (`ls`, `git log`, `pnpm test`), which hides the real bypasses.
+/// Only used on hook paths that can carry advice without a decision (Claude
+/// and Codex), so it never turns an allowed command into a blocked one.
+fn misplaced_opt_out_advice(command: &str, env: &HookEnv) -> Option<String> {
+    if !env.in_tokensave_project || env.disable_grep_hook {
+        return None;
+    }
+    let misplaced = has_inline_opt_out(command) && !runs_guarded_search(command);
+    crate::debug_log::event(
+        crate::debug_log::Level::Debug,
+        "hook",
+        "inline_opt_out",
+        || serde_json::json!({ "misplaced": misplaced }),
+    );
+    misplaced.then(|| build_search_advice(constants::MISPLACED_OPT_OUT_ADVICE))
+}
+
+/// `true` when a stage of `command` starts with a truthy inline
+/// `TOKENSAVE_DISABLE_GREP_HOOK` assignment, read the way the guardrail reads it.
+fn has_inline_opt_out(command: &str) -> bool {
+    if !command.contains(constants::DISABLE_GREP_HOOK_ENV) {
+        return false;
+    }
+    match split_top_level_segments(command) {
+        Some(segments) => segments
+            .iter()
+            .flatten()
+            .any(|stage| strip_command_prefixes(stage).disables_hook),
+        None => strip_command_prefixes(command).disables_hook,
+    }
+}
+
+/// `true` when any word of `command` names a search command the guardrail can
+/// act on. Deliberately generous (an argument named `grep` counts), so the
+/// advice only appears when the prefix certainly does nothing.
+fn runs_guarded_search(command: &str) -> bool {
+    command
+        .split(|c: char| c.is_whitespace() || "|;&()`$'\"{}<>".contains(c))
+        .filter_map(|word| word.rsplit(['/', '\\']).next())
+        .any(|name| {
+            let name = name.strip_suffix(".exe").unwrap_or(name);
+            constants::GUARDED_SEARCH_COMMANDS
+                .iter()
+                .any(|tool| name.eq_ignore_ascii_case(tool))
+        })
+}
+
 fn build_search_advice(advice: &str) -> String {
     serde_json::json!({
         "hookSpecificOutput": {
@@ -1714,8 +1772,9 @@ fn files_redirect_message(tool_label: &str, pattern: &str) -> String {
         "STOP: This {tool_label} searches a tokensave-indexed project for files matching \
          `{pattern}`. Use tokensave_files(pattern=\"{pattern}\") instead — it answers from the \
          index, honors the project's ignore rules, and covers non-code artifacts (specs, \
-         schemas, fixtures) as well as source. To override for this one call, set \
-         TOKENSAVE_DISABLE_GREP_HOOK=1 in the shell."
+         schemas, fixtures) as well as source. To override for this one search only, \
+         prefix this command with TOKENSAVE_DISABLE_GREP_HOOK=1; never add it to other \
+         commands."
     )
 }
 
@@ -1734,9 +1793,11 @@ fn redirect_message(tool_label: &str, pattern: &str, found: &SymbolMatch<'_>) ->
          For text matches, including references and comments, keep the original pattern, \
          paths, and filters. For a supported shell search, run it as `tokensave grep` \
          followed by the original grep, rg, or git grep command to add index facts. \
-         To run the original search directly, prefix a Bash command with \
-         TOKENSAVE_DISABLE_GREP_HOOK=1, or set it in the agent's launch environment \
-         for the Grep tool."
+         A search of logs, docs, or config passes when it names the file type, for \
+         example --include='*.md'. To run this original search directly, prefix only \
+         this grep, rg, or git grep command with TOKENSAVE_DISABLE_GREP_HOOK=1 (it has \
+         no effect on other commands, so never add it to them), or set it in the \
+         agent's launch environment for the Grep tool."
     )
 }
 
@@ -3314,6 +3375,61 @@ mod claude_grep_tests {
         let decision = evaluate_pre_tool_use_event(&other_host.to_string(), &env, true, false);
         let output: serde_json::Value = serde_json::from_str(&decision).unwrap_or_default();
         assert_eq!(output["permission"], "deny");
+    }
+}
+
+#[cfg(test)]
+mod misplaced_opt_out_tests {
+    use super::{evaluate_pre_tool_use_event, has_inline_opt_out, runs_guarded_search, HookEnv};
+
+    #[test]
+    fn codex_shell_commands_get_the_note_whatever_the_shell() {
+        let env = HookEnv {
+            in_tokensave_project: true,
+            ..HookEnv::default()
+        };
+        for (tool, shell) in [("shell_command", None), ("Bash", Some("bash"))] {
+            let mut input =
+                serde_json::json!({ "command": "TOKENSAVE_DISABLE_GREP_HOOK=1 pnpm test" });
+            if let Some(shell) = shell {
+                input["shell"] = serde_json::json!(shell);
+            }
+            let event = serde_json::json!({ "tool_name": tool, "tool_input": input });
+            let output = evaluate_pre_tool_use_event(&event.to_string(), &env, false, false);
+            assert!(output.contains("has no effect here"), "{tool}: {output}");
+            assert!(!output.contains("deny"), "{output}");
+        }
+        let search = serde_json::json!({
+            "tool_name": "shell_command",
+            "tool_input": { "command": "TOKENSAVE_DISABLE_GREP_HOOK=1 rg readValue" },
+        });
+        let output = evaluate_pre_tool_use_event(&search.to_string(), &env, false, false);
+        assert!(!output.contains("has no effect here"), "{output}");
+    }
+
+    #[test]
+    fn detection_reads_the_command_like_the_guardrail() {
+        assert!(has_inline_opt_out("TOKENSAVE_DISABLE_GREP_HOOK=1 ls"));
+        assert!(has_inline_opt_out(
+            "FOO=1 TOKENSAVE_DISABLE_GREP_HOOK=yes ls"
+        ));
+        assert!(has_inline_opt_out(
+            "ls && TOKENSAVE_DISABLE_GREP_HOOK=1 git log"
+        ));
+        assert!(!has_inline_opt_out("TOKENSAVE_DISABLE_GREP_HOOK=0 ls"));
+        assert!(!has_inline_opt_out(
+            "TOKENSAVE_DISABLE_GREP_HOOK=1 TOKENSAVE_DISABLE_GREP_HOOK=0 ls"
+        ));
+        assert!(!has_inline_opt_out("echo TOKENSAVE_DISABLE_GREP_HOOK=1"));
+
+        assert!(runs_guarded_search("git grep foo"));
+        assert!(runs_guarded_search("ls | grep foo"));
+        assert!(runs_guarded_search("/usr/local/bin/rg foo"));
+        assert!(runs_guarded_search("C:\\tools\\rg.exe foo"));
+        assert!(runs_guarded_search("find . -name x"));
+        assert!(!runs_guarded_search("git log --grep=fix"));
+        assert!(!runs_guarded_search("pnpm test"));
+        assert!(!runs_guarded_search("cargo test grep_annotate"));
     }
 }
 
