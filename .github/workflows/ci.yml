@@ -33,3 +33,22 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets --all-features
+
+  # Single required check for branch protection. A matrix job reports under
+  # its expanded names (`Test (ubuntu-latest)`, ...), so require this job
+  # instead of each platform. No job above is conditional, so anything other
+  # than `success` (failure, cancelled or skipped) fails the check.
+  ci-ok:
+    name: CI OK
+    if: always()
+    needs: [test, lint]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail unless every needed job succeeded
+        if: >-
+          contains(needs.*.result, 'failure') ||
+          contains(needs.*.result, 'cancelled') ||
+          contains(needs.*.result, 'skipped')
+        run: |
+          echo 'needs: ${{ toJSON(needs) }}'
+          exit 1
