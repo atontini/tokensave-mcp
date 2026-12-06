@@ -1162,14 +1162,20 @@ fn bash_search_advice(command: &str, env: &HookEnv) -> Option<String> {
     let [pattern, target] = &args[first_positional..] else {
         return None;
     };
-    if pattern.len() > MAX_PATTERN_LEN
-        || target.starts_with('-')
-        || !target_looks_like_code(target, &[], "", env)
-    {
+    if pattern.len() > MAX_PATTERN_LEN || target.starts_with('-') {
+        return None;
+    }
+    let target_path = env.base()?.join(target).canonicalize().ok()?;
+    // The search may target another initialized project, such as a linked
+    // worktree, while the session runs from this one (#1328). Advise against
+    // the project that owns the target; everything below reads that one.
+    let owner = target_project_env(env, &target_path)?;
+    let env = &owner;
+    if !target_looks_like_code(target, &[], "", env) {
         return None;
     }
     let root = env.project_root.as_deref()?.canonicalize().ok()?;
-    let target = env.base()?.join(target).canonicalize().ok()?;
+    let target = target_path;
     let relative = target.strip_prefix(&root).ok()?;
     let symbol = bash_advisory_symbol(pattern, &target)?;
     let mut scope = relative.to_str()?.to_owned();
@@ -1189,6 +1195,34 @@ fn bash_search_advice(command: &str, env: &HookEnv) -> Option<String> {
          or unavailable."
     );
     Some(build_search_advice(&advice))
+}
+
+/// The hook environment for the initialized project that owns `target` (a
+/// canonical path), or `None` when no initialized project owns it.
+///
+/// The innermost initialized project wins, so a worktree nested inside the
+/// session's checkout is answered from its own index. Discovery walks only the
+/// target's own ancestors, which bounds it by the path's depth, and the
+/// session's directory is kept so relative targets resolve as before.
+fn target_project_env(env: &HookEnv, target: &Path) -> Option<HookEnv> {
+    let event_root = env.project_root.as_deref()?.canonicalize().ok()?;
+    let start = if target.is_dir() {
+        target
+    } else {
+        target.parent()?
+    };
+    let owner = crate::config::discover_project_root(start)
+        .and_then(|root| root.canonicalize().ok())
+        .filter(|root| target.starts_with(root));
+    match owner {
+        Some(root) if root != event_root => Some(HookEnv {
+            in_tokensave_project: true,
+            project_root: Some(root),
+            ..env.clone()
+        }),
+        _ if target.starts_with(&event_root) => Some(env.clone()),
+        _ => None,
+    }
 }
 
 /// Non-blocking advice for an inline `TOKENSAVE_DISABLE_GREP_HOOK=<truthy>` on
