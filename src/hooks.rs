@@ -247,16 +247,21 @@ pub fn evaluate_antigravity_pre_tool_use(raw: &str) -> String {
 }
 
 /// Pure decision logic for Antigravity's `PreToolUse` protojson contract with
-/// an explicit environment snapshot.
+/// an explicit environment snapshot (#1262, #1285).
 ///
-/// Honors `cwd` from the event when it points to an existing absolute
-/// directory, redirects eligible `run_command` search invocations (`rg`,
-/// `grep`, `git grep`, `find`) to `tokensave` MCP tools, and allows all other
-/// commands, non-code targets, unindexed projects, and opt-outs.
+/// Honors `cwd` and `conversationId` from the event, redirects eligible
+/// `run_command` search invocations (`rg`, `grep`, `git grep`, `find`) and
+/// native Antigravity search tools (`grep_search`, `find_by_name`) to
+/// `tokensave` MCP tools, and allows all other tools, legitimate regex/literal
+/// searches, non-code targets, unindexed projects, explicit user requests,
+/// disabled hooks, and conversation-scoped native fallback grants.
 pub fn evaluate_antigravity_pre_tool_use_with_env(raw: &str, env: &HookEnv) -> String {
     let Ok(event) = serde_json::from_str::<Value>(raw) else {
         return build_antigravity_allow_message();
     };
+    if antigravity_user_requested_native_search(&event) {
+        return build_antigravity_allow_message();
+    }
     let env = env.for_event(&event);
     let Some(tool_call) = event
         .get(constants::ANTIGRAVITY_TOOL_CALL_KEY)
@@ -264,30 +269,117 @@ pub fn evaluate_antigravity_pre_tool_use_with_env(raw: &str, env: &HookEnv) -> S
     else {
         return build_antigravity_allow_message();
     };
-    if tool_call
+    let Some(tool_name) = tool_call
         .get(constants::ANTIGRAVITY_TOOL_NAME_KEY)
         .and_then(Value::as_str)
-        != Some(constants::ANTIGRAVITY_RUN_COMMAND_TOOL)
-    {
+    else {
         return build_antigravity_allow_message();
-    }
-    let Some(command) = tool_call
+    };
+    let Some(args) = tool_call
         .get(constants::ANTIGRAVITY_TOOL_ARGS_KEY)
         .and_then(Value::as_object)
-        .and_then(|args| args.get(constants::ANTIGRAVITY_COMMAND_LINE_ARG))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|cmd| !cmd.is_empty())
     else {
         return build_antigravity_allow_message();
     };
 
-    if let Some(reason) =
-        evaluate_bash_command(command, &env).or_else(|| evaluate_find_command(command, &env))
-    {
+    let decision = match tool_name {
+        constants::ANTIGRAVITY_RUN_COMMAND_TOOL => args
+            .get(constants::ANTIGRAVITY_COMMAND_LINE_ARG)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cmd| !cmd.is_empty())
+            .and_then(|command| {
+                evaluate_bash_command(command, &env)
+                    .or_else(|| evaluate_find_command(command, &env))
+            }),
+        constants::ANTIGRAVITY_GREP_SEARCH_TOOL => evaluate_antigravity_grep_search(args, &env),
+        constants::ANTIGRAVITY_FIND_BY_NAME_TOOL => evaluate_antigravity_find_by_name(args, &env),
+        _ => None,
+    };
+
+    if let Some(reason) = decision {
         return build_antigravity_deny_message(&reason);
     }
     build_antigravity_allow_message()
+}
+
+fn antigravity_user_requested_native_search(event: &Value) -> bool {
+    let Some(input) = event
+        .get(constants::ANTIGRAVITY_LAST_USER_INPUT_KEY)
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    let lowered = input.to_ascii_lowercase();
+    constants::ANTIGRAVITY_EXPLICIT_NATIVE_SEARCH_PHRASES
+        .iter()
+        .any(|phrase| lowered.contains(phrase))
+}
+
+/// Normalize Antigravity IDE/App `grep_search` arguments (`Query`,
+/// `SearchPath`, `Includes`) onto the shared `Grep` decision engine.
+fn evaluate_antigravity_grep_search(
+    args: &serde_json::Map<String, Value>,
+    env: &HookEnv,
+) -> Option<String> {
+    let query = args
+        .get(constants::ANTIGRAVITY_GREP_QUERY_ARG)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|q| !q.is_empty())?;
+    let search_path = args
+        .get(constants::ANTIGRAVITY_GREP_SEARCH_PATH_ARG)
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let glob = match args.get(constants::ANTIGRAVITY_GREP_INCLUDES_ARG) {
+        None | Some(Value::Null) => "",
+        Some(Value::Array(items)) if items.is_empty() => "",
+        Some(Value::Array(items)) if items.len() == 1 => items[0].as_str()?,
+        // Multiple include filters may intentionally mix code and non-code files; fail open.
+        _ => return None,
+    };
+    let mut normalized = serde_json::json!({
+        "pattern": query,
+        "path": search_path,
+        "output_mode": "content",
+    });
+    if !glob.is_empty() {
+        normalized["glob"] = Value::String(glob.to_string());
+    }
+    evaluate_grep_tool_input(&normalized, env)
+}
+
+/// Normalize Antigravity IDE/App `find_by_name` arguments (`SearchDirectory`,
+/// `Pattern`, `Extensions`) onto the shared `Glob` decision engine.
+fn evaluate_antigravity_find_by_name(
+    args: &serde_json::Map<String, Value>,
+    env: &HookEnv,
+) -> Option<String> {
+    let directory = args
+        .get(constants::ANTIGRAVITY_FIND_DIRECTORY_ARG)
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let pattern = args
+        .get(constants::ANTIGRAVITY_FIND_PATTERN_ARG)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            let exts = args
+                .get(constants::ANTIGRAVITY_FIND_EXTENSIONS_ARG)
+                .and_then(Value::as_array)?;
+            if exts.len() != 1 {
+                return None;
+            }
+            let ext = exts[0].as_str()?.trim().trim_start_matches('.');
+            (!ext.is_empty()).then(|| format!("*.{ext}"))
+        })?;
+    let normalized = serde_json::json!({
+        "pattern": pattern,
+        "path": directory,
+    });
+    evaluate_glob_tool_input(&normalized, env)
 }
 
 /// Returns `true` when `raw` parses as an Antigravity camelCase protojson
@@ -3326,6 +3418,7 @@ fn event_session_id(event: &Value) -> Option<String> {
     const MAX_SESSION_ID_LEN: usize = 128;
     event
         .get("session_id")
+        .or_else(|| event.get(constants::ANTIGRAVITY_CONVERSATION_ID_KEY))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty() && id.len() <= MAX_SESSION_ID_LEN)
@@ -3779,5 +3872,254 @@ mod redirect_graph_root_tests {
             message.contains("tokensave_files(pattern=\"**/*.rs\") instead"),
             "{message}"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, reason = "test assertions")]
+mod antigravity_guardrail_tests {
+    use super::{evaluate_antigravity_pre_tool_use_with_env, event_session_id, HookEnv};
+    use crate::search_fallback::{SearchFallback, SearchOutcome};
+    use serde_json::{json, Value};
+    use std::path::Path;
+    use std::time::SystemTime;
+
+    fn indexed_project() -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("repo");
+        let ts_dir = root.join(".tokensave");
+        std::fs::create_dir_all(&ts_dir).expect("create .tokensave");
+        std::fs::write(ts_dir.join("tokensave.db"), b"").expect("seed db marker");
+        std::fs::create_dir_all(root.join("src")).expect("create src");
+        std::fs::write(root.join("src/lib.rs"), "pub fn handle_request() {}\n")
+            .expect("seed src/lib.rs");
+        std::fs::write(root.join("README.md"), "handle_request\n").expect("seed README.md");
+        (tmp, root)
+    }
+
+    fn decision(raw: &str, env: &HookEnv) -> Value {
+        let out = evaluate_antigravity_pre_tool_use_with_env(raw, env);
+        serde_json::from_str(&out).expect("valid antigravity JSON")
+    }
+
+    fn grep_event(
+        query: &str,
+        search_path: &str,
+        cwd: &Path,
+        conv_id: Option<&str>,
+        last_user_input: Option<&str>,
+    ) -> String {
+        let mut payload = json!({
+            "hookEventName": "PreToolUse",
+            "cwd": cwd.to_string_lossy(),
+            "toolCall": {
+                "id": "toolu_grep_1",
+                "name": "grep_search",
+                "args": {
+                    "Query": query,
+                    "SearchPath": search_path,
+                }
+            }
+        });
+        if let Some(id) = conv_id {
+            payload["conversationId"] = json!(id);
+        }
+        if let Some(input) = last_user_input {
+            payload["lastUserInput"] = json!(input);
+        }
+        payload.to_string()
+    }
+
+    fn find_event(
+        pattern: Option<&str>,
+        extensions: Option<&[&str]>,
+        dir: &str,
+        cwd: &Path,
+    ) -> String {
+        let mut args = serde_json::Map::new();
+        args.insert("SearchDirectory".to_string(), json!(dir));
+        if let Some(pat) = pattern {
+            args.insert("Pattern".to_string(), json!(pat));
+        }
+        if let Some(exts) = extensions {
+            args.insert("Extensions".to_string(), json!(exts));
+        }
+        json!({
+            "hookEventName": "PreToolUse",
+            "cwd": cwd.to_string_lossy(),
+            "toolCall": {
+                "id": "toolu_find_1",
+                "name": "find_by_name",
+                "args": Value::Object(args),
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn event_session_id_accepts_antigravity_conversation_id() {
+        let event = json!({ "conversationId": "conv-abc-123" });
+        assert_eq!(event_session_id(&event).as_deref(), Some("conv-abc-123"));
+    }
+
+    #[test]
+    fn grep_search_redirects_symbol_and_allows_regex_non_code_and_opt_outs() {
+        let (_tmp, root) = indexed_project();
+        let env = HookEnv::from_runtime_at(Some(&root));
+
+        let denied = decision(
+            &grep_event("handle_request", "src", &root, Some("conv-1"), None),
+            &env,
+        );
+        assert_eq!(denied["decision"], "deny");
+        assert!(denied["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("tokensave_search")));
+
+        // Regex pattern -> allowed (false-positive protection).
+        let regex_allowed = decision(
+            &grep_event("handle_.*request", "src", &root, Some("conv-1"), None),
+            &env,
+        );
+        assert_eq!(regex_allowed["decision"], "allow");
+
+        // Multi-word literal phrase -> allowed.
+        let literal_allowed = decision(
+            &grep_event("failed to open", "src", &root, Some("conv-1"), None),
+            &env,
+        );
+        assert_eq!(literal_allowed["decision"], "allow");
+
+        // Non-code file target -> allowed.
+        let doc_allowed = decision(
+            &grep_event("handle_request", "README.md", &root, Some("conv-1"), None),
+            &env,
+        );
+        assert_eq!(doc_allowed["decision"], "allow");
+
+        // Explicit user request for native search -> allowed.
+        let explicit_allowed = decision(
+            &grep_event(
+                "handle_request",
+                "src",
+                &root,
+                Some("conv-1"),
+                Some("Please run grep_search for handle_request in src"),
+            ),
+            &env,
+        );
+        assert_eq!(explicit_allowed["decision"], "allow");
+
+        // Ordinary prompt containing "find" must NOT trigger explicit opt-out.
+        let ordinary_denied = decision(
+            &grep_event(
+                "handle_request",
+                "src",
+                &root,
+                Some("conv-1"),
+                Some("Find which functions handle_request calls"),
+            ),
+            &env,
+        );
+        assert_eq!(ordinary_denied["decision"], "deny");
+
+        // Disabled hook -> allowed.
+        let disabled_env = HookEnv {
+            disable_grep_hook: true,
+            ..env.clone()
+        };
+        assert_eq!(
+            decision(
+                &grep_event("handle_request", "src", &root, Some("conv-1"), None),
+                &disabled_env
+            )["decision"],
+            "allow"
+        );
+
+        // Unindexed repo -> allowed.
+        let unindexed = tempfile::tempdir().expect("unindexed");
+        assert_eq!(
+            decision(
+                &grep_event("handle_request", "src", unindexed.path(), None, None),
+                &HookEnv::default()
+            )["decision"],
+            "allow"
+        );
+    }
+
+    #[test]
+    fn find_by_name_redirects_code_globs_and_allows_non_code() {
+        let (_tmp, root) = indexed_project();
+        let env = HookEnv::from_runtime_at(Some(&root));
+
+        let by_pattern = decision(&find_event(Some("*.rs"), None, "src", &root), &env);
+        assert_eq!(by_pattern["decision"], "deny");
+        assert!(by_pattern["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("tokensave_files")));
+
+        let by_ext = decision(&find_event(None, Some(&["rs"]), "src", &root), &env);
+        assert_eq!(by_ext["decision"], "deny");
+
+        let non_code = decision(&find_event(Some("*.md"), None, ".", &root), &env);
+        assert_eq!(non_code["decision"], "allow");
+    }
+
+    #[test]
+    fn conversation_scoped_fallback_allows_native_recovery_without_looping() {
+        let (_tmp, root) = indexed_project();
+        let env = HookEnv::from_runtime_at(Some(&root));
+
+        let fallback = SearchFallback::new(crate::config::get_tokensave_dir(&root));
+        // Record a one-shot native fallback grant scoped to conv-A after an
+        // empty/insufficient TokenSave search.
+        let _ = fallback.record(
+            Some("conv-A"),
+            "handle_request",
+            SearchOutcome::Empty,
+            SystemTime::now(),
+        );
+
+        // A different conversation (conv-B) must still be steered to TokenSave.
+        let run_cmd_b = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-B",
+            "cwd": root.to_string_lossy(),
+            "toolCall": {
+                "id": "toolu_cmd_2",
+                "name": "run_command",
+                "args": { "CommandLine": "rg -n handle_request src/lib.rs" }
+            }
+        })
+        .to_string();
+        assert_eq!(decision(&run_cmd_b, &env)["decision"], "deny");
+
+        // In conv-A, run_command for handle_request is temporarily allowed so
+        // the agent recovers cleanly instead of looping, consuming the grant.
+        let run_cmd_a = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-A",
+            "cwd": root.to_string_lossy(),
+            "toolCall": {
+                "id": "toolu_cmd_1",
+                "name": "run_command",
+                "args": { "CommandLine": "rg -n handle_request src/lib.rs" }
+            }
+        })
+        .to_string();
+        assert_eq!(decision(&run_cmd_a, &env)["decision"], "allow");
+
+        // After the one-shot grant is consumed, guardrails re-engage for conv-A.
+        let grep_after_recovery = grep_event("handle_request", "src", &root, Some("conv-A"), None);
+        assert_eq!(decision(&grep_after_recovery, &env)["decision"], "deny");
+
+        // Recording another fallback grant also allows native grep_search in conv-A.
+        let _ = fallback.record(
+            Some("conv-A"),
+            "handle_request",
+            SearchOutcome::Empty,
+            SystemTime::now(),
+        );
+        assert_eq!(decision(&grep_after_recovery, &env)["decision"], "allow");
     }
 }

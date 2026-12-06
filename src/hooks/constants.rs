@@ -264,18 +264,48 @@ pub(super) const POWERSHELL_PATH_SEPARATORS: [char; 2] = ['/', '\\'];
 /// GNU grep short switches that take no argument and can precede `-r` or `-R` in a cluster.
 pub(super) const GREP_NO_VALUE_FLAGS: &str = "EFGPVabchilnorsvwxzHLRZqI";
 
-/// Antigravity `PreToolUse` protojson field names and decision values (#1262).
+/// Antigravity `PreToolUse` protojson field names and decision values (#1262, #1285).
 pub(super) const ANTIGRAVITY_HOOK_EVENT_KEY: &str = "hookEventName";
 pub(super) const ANTIGRAVITY_PRE_TOOL_USE_EVENT: &str = "PreToolUse";
+pub(super) const ANTIGRAVITY_CONVERSATION_ID_KEY: &str = "conversationId";
+pub(super) const ANTIGRAVITY_LAST_USER_INPUT_KEY: &str = "lastUserInput";
 pub(super) const ANTIGRAVITY_TOOL_CALL_KEY: &str = "toolCall";
 pub(super) const ANTIGRAVITY_TOOL_NAME_KEY: &str = "name";
 pub(super) const ANTIGRAVITY_TOOL_ARGS_KEY: &str = "args";
 pub(super) const ANTIGRAVITY_RUN_COMMAND_TOOL: &str = "run_command";
+pub(super) const ANTIGRAVITY_GREP_SEARCH_TOOL: &str = "grep_search";
+pub(super) const ANTIGRAVITY_FIND_BY_NAME_TOOL: &str = "find_by_name";
 pub(super) const ANTIGRAVITY_COMMAND_LINE_ARG: &str = "CommandLine";
+pub(super) const ANTIGRAVITY_GREP_QUERY_ARG: &str = "Query";
+pub(super) const ANTIGRAVITY_GREP_SEARCH_PATH_ARG: &str = "SearchPath";
+pub(super) const ANTIGRAVITY_GREP_INCLUDES_ARG: &str = "Includes";
+pub(super) const ANTIGRAVITY_FIND_DIRECTORY_ARG: &str = "SearchDirectory";
+pub(super) const ANTIGRAVITY_FIND_PATTERN_ARG: &str = "Pattern";
+pub(super) const ANTIGRAVITY_FIND_EXTENSIONS_ARG: &str = "Extensions";
 pub(super) const ANTIGRAVITY_DECISION_KEY: &str = "decision";
 pub(super) const ANTIGRAVITY_DECISION_ALLOW: &str = "allow";
 pub(super) const ANTIGRAVITY_DECISION_DENY: &str = "deny";
 pub(super) const ANTIGRAVITY_REASON_KEY: &str = "reason";
+
+/// Explicit user instructions in Antigravity `lastUserInput` that ask for a
+/// native search tool or command directly (#1285). Matched case-insensitively
+/// against whole-phrase triggers so ordinary prompts like "find callers of X"
+/// are never exempted.
+pub(super) const ANTIGRAVITY_EXPLICIT_NATIVE_SEARCH_PHRASES: &[&str] = &[
+    "use rg",
+    "run rg",
+    "use ripgrep",
+    "run ripgrep",
+    "use grep",
+    "run grep",
+    "use git grep",
+    "run git grep",
+    "use grep_search",
+    "run grep_search",
+    "use find_by_name",
+    "run find_by_name",
+    "tokensave_disable_grep_hook",
+];
 
 /// Codex hook-event key naming the tool call a `PreToolUse` event belongs to.
 pub(super) const CODEX_TOOL_USE_ID_KEY: &str = "tool_use_id";
