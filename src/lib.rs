@@ -80,6 +80,7 @@ pub mod global_db;
 pub mod hooks;
 pub mod host_services;
 pub mod mcp;
+pub mod serve;
 pub mod vulnerability;
 
 /// Returns true when a project must be fully reindexed on the first MCP call.

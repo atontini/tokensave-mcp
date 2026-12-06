@@ -22,8 +22,31 @@ The engine (indexing, graph queries, context assembly) is
 - `global_db`: the cross-project registry and savings ledger
   (`~/.tokensave/global.db`).
 - `vulnerability`: the dependency vulnerability reachability report.
+- `serve`: the stdio server startup that `tokensave serve` runs (project
+  resolution and its fallbacks, the server registry, the run loop).
 
 Engine modules are re-exported under their `tokensave-core` paths.
+
+## Serving MCP over stdio
+
+`serve::run` resolves the project to serve, then runs the server until the
+client leaves. It tries an explicit path, the project that owns the working
+directory, the main checkout of a linked worktree, the projects registered in
+the global database, and the roots of the MCP `initialize` request. When none
+resolves, the server starts with no default project and tool calls pass
+`graph_root`.
+
+```rust,ignore
+use tokensave_mcp::serve::{self, DefaultServeHost, ServeOptions};
+
+let result = serve::run(ServeOptions::default(), &DefaultServeHost).await;
+// Exit instead of dropping the Tokio runtime: see the `serve::run` docs.
+std::process::exit(if result.is_ok() { 0 } else { 1 });
+```
+
+`DefaultServeHost` serves existing indexes only and never initializes a
+repository. A host that does more (the CLI's `auto_init`) implements
+`serve::ServeHost`.
 
 ## Host services
 
