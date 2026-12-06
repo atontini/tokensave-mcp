@@ -1197,19 +1197,16 @@ mod tests {
             always_load.contains(&"tokensave_status"),
             "tokensave_status must be alwaysLoad"
         );
-        // Structural call-graph tools promoted to alwaysLoad in #333.
+        // The call-graph tool agents use (tokensave-dev/tokensave-cli#1367);
+        // `callees` and `impact` stay deferred.
         assert!(
-            always_load.contains(&"tokensave_impact"),
-            "tokensave_impact must be alwaysLoad"
-        );
-        assert!(
-            always_load.contains(&"tokensave_callees"),
-            "tokensave_callees must be alwaysLoad"
+            always_load.contains(&"tokensave_callers"),
+            "tokensave_callers must be alwaysLoad"
         );
         assert_eq!(
             always_load.len(),
-            5,
-            "exactly 5 tools should be alwaysLoad, got {:?}",
+            4,
+            "exactly 4 tools should be alwaysLoad, got {:?}",
             always_load
         );
     }

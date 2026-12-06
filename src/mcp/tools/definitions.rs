@@ -72,6 +72,18 @@ const GRAPH_ROOT_FEDERATED_DESCRIPTION: &str =
 const GRAPH_BRANCH_DESCRIPTION: &str =
     "Tracked branch to query within graph_root. Requires graph_root.";
 
+/// `path_include` description, shared by every tool with path filters.
+///
+/// Schemas of always-loaded tools are re-sent on every model turn, so this
+/// is kept to one short sentence (Refs tokensave-dev/tokensave-cli#1367).
+const PATH_INCLUDE_DESCRIPTION: &str =
+    "Only results whose file path contains one of these substrings (e.g. \"src\").";
+
+/// `path_exclude` description, shared by every tool with path filters.
+const PATH_EXCLUDE_DESCRIPTION: &str =
+    "Skip results whose file path contains any of these substrings (e.g. \"vendor\"). \
+     Wins over path_include.";
+
 /// The cross-project rules that the `graph_root` descriptions no longer carry
 /// (#576). The server sends this once per session in its instructions.
 pub const GRAPH_SELECTOR_INSTRUCTIONS: &str =
@@ -851,8 +863,8 @@ pub(crate) fn is_always_load(def: &ToolDefinition) -> bool {
 
 /// Returns only the tool definitions that are loaded into the model's context
 /// up front (`anthropic/alwaysLoad`: currently `tokensave_search`,
-/// `tokensave_context`, `tokensave_status`, and the structural call-graph
-/// tools `tokensave_impact` and `tokensave_callees`, see #333).
+/// `tokensave_context`, `tokensave_callers` and `tokensave_status`; see
+/// tokensave-dev/tokensave-cli#1367).
 ///
 /// The remaining ~80 tools are deferred — their full schemas never enter the
 /// context unless the client fetches one on demand — so only this primary
@@ -894,7 +906,7 @@ fn def_search() -> ToolDefinition {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Search query string to match against symbol names"
+                    "description": "Symbol name or keyword to search for"
                 },
                 "limit": {
                     "type": "number",
@@ -903,33 +915,33 @@ fn def_search() -> ToolDefinition {
                 "path_include": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Only include results whose file path contains one of these substrings (e.g. \"src\", \"app\"). Empty/absent means no path constraint."
+                    "description": PATH_INCLUDE_DESCRIPTION
                 },
                 "path_exclude": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Exclude results whose file path contains any of these substrings (e.g. \"node_modules\", \"dist\", \"venv\"). Takes precedence over path_include."
+                    "description": PATH_EXCLUDE_DESCRIPTION
                 },
                 "literal": {
                     "type": "boolean",
-                    "description": "Exact-substring search over source text (for runtime error strings); returns file/line locations instead of ranked symbols, plus `total` matches and `truncated` when `limit` cut the list. Case-sensitive. Default false."
+                    "description": "Exact, case-sensitive substring search over source text; returns file:line matches with `total` and `truncated`. Default false."
                 },
                 "format": {
                     "type": "string",
                     "enum": ["text", "json"],
-                    "description": "Output format. 'text' returns raw source with a short header (no JSON escaping); 'json' returns the structured object. Default 'text'."
+                    "description": "'text' (default, raw source) or 'json' (structured)."
                 },
                 "ids": {
                     "type": "boolean",
-                    "description": "Include node IDs / enclosing IDs in results (both formats). Default false; pass true when you plan a follow-up call."
+                    "description": "Include node IDs for a follow-up call. Default false."
                 },
                 "exact_total": {
                     "type": "boolean",
-                    "description": "Literal mode only. Count every match in the project, not just the ones shown, so `total` is exact. Default true. Pass false to stop the scan as soon as `limit` matches are found: the scan then reads only part of the project and `total` becomes a lower bound, reported as `total_exact: false`."
+                    "description": "Literal mode only. Default true: count every match. false stops at `limit` matches; `total` is then a lower bound (`total_exact: false`)."
                 },
                 "timeout_ms": {
                     "type": "number",
-                    "description": "Literal mode only. Give up on the scan after this many milliseconds and answer with the matches found so far, marked `timed_out: true` and `total_exact: false`. Default 30000; 0 disables the limit."
+                    "description": "Literal mode only. Stop the scan after this many ms and answer with what was found (`timed_out: true`). Default 30000; 0 = no limit."
                 }
             },
             "required": ["query"]
@@ -985,52 +997,52 @@ fn def_context() -> ToolDefinition {
                 },
                 "max_nodes": {
                     "type": "number",
-                    "description": "Maximum number of symbols to include (default: 20)"
+                    "description": "Maximum symbols (default: 20)"
                 },
                 "include_code": {
                     "type": "boolean",
-                    "description": "If true, include source code snippets for key symbols (default: false)"
+                    "description": "Include code snippets for key symbols (default: false)"
                 },
                 "max_code_blocks": {
                     "type": "number",
-                    "description": "Maximum number of code snippets when include_code is true (default: 5)"
+                    "description": "Maximum snippets with include_code (default: 5)"
                 },
                 "max_code_lines": {
                     "type": "number",
-                    "description": "Lines per snippet (max 1000); snippets are also capped at about 1500 bytes"
+                    "description": "Lines per snippet (max 1000; about 1500 bytes at most)"
                 },
                 "mode": {
                     "type": "string",
                     "enum": ["explore", "plan"],
-                    "description": "Context mode: 'explore' (default) for general exploration, 'plan' for implementation planning (adds extension points, dependency order, test coverage)"
+                    "description": "'explore' (default) or 'plan' (adds extension points, dependency order, test coverage)"
                 },
                 "keywords": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Extra search keywords for synonym expansion. Use this when the task uses conceptual terms that may not match symbol names — e.g. for 'authentication', pass [\"login\", \"session\", \"credential\", \"token\", \"auth\"]. The graph is searched for each keyword independently."
+                    "description": "Synonyms searched one by one when the task's terms may not match symbol names, e.g. [\"login\", \"session\", \"token\"] for authentication."
                 },
                 "exclude_node_ids": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Node IDs to exclude from results (pass seen_node_ids from previous call for session deduplication)"
+                    "description": "Node IDs to skip: pass seen_node_ids from the previous call"
                 },
                 "merge_adjacent": {
                     "type": "boolean",
-                    "description": "When true, merge code blocks from the same file whose line ranges are adjacent or overlapping (default: false)"
+                    "description": "Merge adjacent or overlapping code blocks of one file (default: false)"
                 },
                 "max_per_file": {
                     "type": "number",
-                    "description": "Maximum symbols from a single file in results. Prevents one large file from dominating (default: max_nodes/3, minimum 3)"
+                    "description": "Maximum symbols per file (default: max_nodes/3, minimum 3)"
                 },
                 "path_include": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Only include results whose file path contains one of these substrings (e.g. \"src\", \"app\"). Empty/absent means no path constraint."
+                    "description": PATH_INCLUDE_DESCRIPTION
                 },
                 "path_exclude": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Exclude results whose file path contains any of these substrings (e.g. \"node_modules\", \"dist\", \"venv\"). Takes precedence over path_include."
+                    "description": PATH_EXCLUDE_DESCRIPTION
                 }
             },
             "anyOf": [{"required": ["task"]}, {"required": ["query"]}]
@@ -1156,13 +1168,15 @@ fn def_signature() -> ToolDefinition {
     )
 }
 
-// `impact` and `callees` are eagerly loaded (#333): the call-graph tools are
-// where a pre-built index has its clearest advantage over grep-and-read, but
-// measured usage showed them at ~0 calls because they sat behind a ToolSearch
-// round-trip the model had to already suspect existed. Their schemas are small
-// and the prompt prefix is cached, so surfacing them up front is cheap.
+// ── Deferred tools (discovered via ToolSearch on demand) ────────────────
+
+// `callees` and `impact` were eagerly loaded in #333 and are deferred again
+// (Refs tokensave-dev/tokensave-cli#1367): the 165-trial agent benchmark of
+// 2026-12-06 recorded 0 calls to either, even on its `impact` task, while
+// their 4.4 KB of schema was re-sent on every model turn. `callers`, the
+// call-graph tool the agents did use, takes their place.
 fn def_callees() -> ToolDefinition {
-    def_always_load(
+    def(
         "tokensave_callees",
         "Callees",
         "Find all callees of a given node (function, method, etc.) up to a \
@@ -1207,7 +1221,7 @@ fn def_callees() -> ToolDefinition {
 }
 
 fn def_impact() -> ToolDefinition {
-    def_always_load(
+    def(
         "tokensave_impact",
         "Impact Radius",
         "Compute the impact radius of a node: all symbols that directly or indirectly depend on it. \
@@ -1242,51 +1256,45 @@ fn def_impact() -> ToolDefinition {
     )
 }
 
-// ── Deferred tools (discovered via ToolSearch on demand) ────────────────
-
+// `callers` is eagerly loaded (Refs tokensave-dev/tokensave-cli#1367): it is
+// the call-graph tool agents reach for, and behind ToolSearch it cost an extra
+// model turn in 3 of 5 benchmark trials of the `callers` task.
 fn def_callers() -> ToolDefinition {
-    def(
+    def_always_load(
         "tokensave_callers",
         "Callers",
-        "Find callers of a given node (function, method, etc.). Direct results \
-         list every extracted call to the target's name, not only resolved \
-         edges: each caller's `references` label every site `confirmed`, \
-         `other`, `ambiguous` or `unresolved`, and uncertain sites carry \
-         `to_read: true`. Pass max_depth > 1 to also follow the chain \
-         transitively. Each result includes `depth` (1 = direct caller), `line` \
-         (a call-site line), `lines` (every call-site line, ascending; a caller \
-         is listed once) and `def_line`/`end_line` (the caller's own span). \
-         Trait-dispatched callers of concrete impl methods are included and \
-         tagged `dispatch_via_trait: true`; pass `resolve_dispatch: false` to \
-         disable this. Pass `node_id`, or `symbol` to name the target directly: \
-         each match is answered in its own group (`symbol`, `match_count`, \
-         `matches[]` with `callers`), up to `max_matches`.",
+        "Find callers of a function, method or other node, named by `node_id` or \
+         `symbol`. Direct results list every extracted call to the target's name: \
+         `references` label each site `confirmed`, `other`, `ambiguous` or \
+         `unresolved`, and uncertain sites carry `to_read: true`. Each caller has \
+         `depth`, `lines` (its call sites) and `def_line`/`end_line`; \
+         trait-dispatched callers are tagged `dispatch_via_trait: true`.",
         json!({
             "type": "object",
             "properties": {
                 "node_id": {
                     "type": "string",
-                    "description": "The unique node ID to find callers for. Takes precedence over `symbol`; one of the two is required."
+                    "description": "Node ID of the target. Takes precedence over `symbol`; one of the two is required."
                 },
                 "symbol": {
                     "type": "string",
-                    "description": "Symbol name to find callers for instead of node_id (e.g. 'RefreshAsync'). Resolved as tokensave_body resolves it: 'Coordinator.RefreshAsync', 'Coordinator::RefreshAsync' and 'App.Coordinator.RefreshAsync' all work (trailing segments are matched), and a function or type outranks a same-named field or import. Overloads are answered together."
+                    "description": "Symbol name instead of node_id, e.g. 'RefreshAsync' or 'Coordinator::RefreshAsync' (trailing segments match). Overloads are answered together."
                 },
                 "max_matches": {
                     "type": "number",
-                    "description": "When `symbol` matches several symbols, answer up to this many, each in its own group headed by qualified name, kind, file, line, end_line and node_id (default: 3, max: 20). Further matches are listed without results, in tokensave_search rank order, for a follow-up call by node_id."
+                    "description": "When `symbol` matches several symbols, answer up to this many, one group each (default: 3, max: 20); the rest are listed for a follow-up by node_id."
                 },
                 "limit": {
                     "type": "number",
-                    "description": "Maximum callers and direct call references inspected per match (default: 50, max: 500). When more exist, the result reports caller and reference counts plus truncation explicitly."
+                    "description": "Maximum callers and call references per match (default: 50, max: 500); truncation is reported."
                 },
                 "max_depth": {
                     "type": "number",
-                    "description": "Maximum traversal depth, 1-10 (default: 1 = direct callers only). Higher values also return transitive callers, each tagged with its `depth`."
+                    "description": "Traversal depth, 1-10 (default: 1 = direct callers). Higher values add transitive callers."
                 },
                 "resolve_dispatch": {
                     "type": "boolean",
-                    "description": "If true (default), include generic callers that invoke the corresponding trait method."
+                    "description": "If true (default), include callers through the trait method."
                 }
             }
         }),
@@ -1457,12 +1465,12 @@ fn def_dead_code() -> ToolDefinition {
                 "path_include": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Only include results whose file path contains one of these substrings (e.g. \"src\", \"app\"). Empty/absent means no path constraint."
+                    "description": PATH_INCLUDE_DESCRIPTION
                 },
                 "path_exclude": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Exclude results whose file path contains any of these substrings (e.g. \"node_modules\", \"dist\", \"venv\"). Takes precedence over path_include."
+                    "description": PATH_EXCLUDE_DESCRIPTION
                 }
             }
         }),
@@ -1575,12 +1583,12 @@ fn def_hotspots() -> ToolDefinition {
                 "path_include": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Only include results whose file path contains one of these substrings (e.g. \"src\", \"app\"). Empty/absent means no path constraint."
+                    "description": PATH_INCLUDE_DESCRIPTION
                 },
                 "path_exclude": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Exclude results whose file path contains any of these substrings (e.g. \"node_modules\", \"dist\", \"venv\"). Takes precedence over path_include."
+                    "description": PATH_EXCLUDE_DESCRIPTION
                 }
             }
         }),
@@ -1705,12 +1713,12 @@ fn def_unused_imports() -> ToolDefinition {
                 "path_include": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Only include results whose file path contains one of these substrings (e.g. \"src\", \"app\"). Empty/absent means no path constraint."
+                    "description": PATH_INCLUDE_DESCRIPTION
                 },
                 "path_exclude": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Exclude results whose file path contains any of these substrings (e.g. \"node_modules\", \"dist\", \"venv\"). Takes precedence over path_include."
+                    "description": PATH_EXCLUDE_DESCRIPTION
                 }
             }
         }),
@@ -2149,7 +2157,7 @@ fn def_branch_search() -> ToolDefinition {
                 },
                 "query": {
                     "type": "string",
-                    "description": "Search query string to match against symbol names"
+                    "description": "Symbol name or keyword to search for"
                 },
                 "limit": {
                     "type": "number",
@@ -2855,7 +2863,7 @@ fn def_body() -> ToolDefinition {
                 "format": {
                     "type": "string",
                     "enum": ["text", "json"],
-                    "description": "Output format. 'text' returns raw source with a short header (no JSON escaping); 'json' returns the structured object. Default 'text'."
+                    "description": "'text' (default, raw source) or 'json' (structured)."
                 }
             }
         }),
@@ -3402,7 +3410,7 @@ fn def_read() -> ToolDefinition {
                 "format": {
                     "type": "string",
                     "enum": ["text", "json"],
-                    "description": "Output format. 'text' returns raw source with a short header (no JSON escaping); 'json' returns the structured object. Default 'text'."
+                    "description": "'text' (default, raw source) or 'json' (structured)."
                 }
             },
             "allOf": [{
@@ -4260,14 +4268,14 @@ mod tests {
         let primary = get_always_load_tool_definitions();
         let names: Vec<&str> = primary.iter().map(|d| d.name.as_str()).collect();
         // Exactly the tools built via `def_always_load`, in `get_tool_definitions`
-        // push order. `callees` and `impact` joined the set in #333.
+        // push order. `callees` and `impact` were deferred again and `callers`
+        // made eager by tokensave-dev/tokensave-cli#1367.
         assert_eq!(
             names,
             [
                 "tokensave_search",
                 "tokensave_context",
-                "tokensave_callees",
-                "tokensave_impact",
+                "tokensave_callers",
                 "tokensave_status"
             ]
         );

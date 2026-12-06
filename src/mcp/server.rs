@@ -4622,7 +4622,7 @@ mod default_footprint_tests {
     /// once per session, so this is the fixed context cost of a default
     /// install. Raise it only with a reason stated in the pull request, and
     /// update the report.
-    const DEFAULT_FOOTPRINT_BYTES: usize = 25_068;
+    const DEFAULT_FOOTPRINT_BYTES: usize = 22_834;
 
     /// The default footprint: the core toolset with no area revealed, and the
     /// instructions with savings reporting off and no sibling projects. The
@@ -4819,6 +4819,28 @@ mod default_footprint_tests {
     /// The core list does not include `tokensave_ast_grep_rewrite`, so the
     /// count does not depend on `ast-grep` being on `PATH`, and no definition
     /// depends on a language feature.
+    /// Bytes of the compact JSON of the `anthropic/alwaysLoad` schemas.
+    ///
+    /// A client that defers tool schemas (Claude Code) still sends these on
+    /// every model turn, so they are the per-turn cost the agent benchmark of
+    /// tokensave-dev/tokensave-cli#1367 measured. Raise it only with a reason
+    /// stated in the pull request, and update the report.
+    const ALWAYS_LOAD_FOOTPRINT_BYTES: usize = 7_082;
+
+    #[test]
+    fn the_always_loaded_schemas_stay_within_their_byte_budget() {
+        let always_load = crate::mcp::tools::get_always_load_tool_definitions();
+        let bytes = serde_json::to_string(&always_load)
+            .unwrap_or_default()
+            .len();
+        assert!(
+            bytes <= ALWAYS_LOAD_FOOTPRINT_BYTES,
+            "the alwaysLoad schemas are {bytes} bytes, over the recorded \
+             {ALWAYS_LOAD_FOOTPRINT_BYTES}; state the reason in the PR and update \
+             ALWAYS_LOAD_FOOTPRINT_BYTES and docs/MCP-FOOTPRINT-BASELINE.md"
+        );
+    }
+
     #[test]
     fn the_default_tools_list_and_instructions_stay_within_their_byte_budget() {
         assert_eq!(
