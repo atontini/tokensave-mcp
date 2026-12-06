@@ -87,15 +87,48 @@ pub(super) async fn handle_search(
     scope_prefix: Option<&str>,
     session: Option<&SessionState>,
 ) -> Result<ToolResult> {
-    use crate::search_fallback::{RetryDecision, SearchFallback};
-
     let Some(query) = args.get("query").and_then(Value::as_str).map(str::to_owned) else {
         return search_one(cg, &args, scope_prefix, session, false).await;
     };
+    let (mut result, granted) =
+        search_with_fallback(cg, &args, &query, scope_prefix, session, false).await;
+    if let Some(outcome) = granted {
+        let text_format = args
+            .get("format")
+            .and_then(Value::as_str)
+            .is_none_or(|f| f == "text");
+        if let (Ok(output), true) = (&mut result, text_format) {
+            append_fallback_note(output, outcome);
+        }
+    }
+    result
+}
+
+/// Runs one search under the native-search fallback policy (#1258): retries
+/// a transient failure within the policy's bounds and records the outcome,
+/// which grants one native search for `query` when tokensave failed, could
+/// not run it or found nothing, and clears any grant on a hit.
+///
+/// Returns the result and, when a grant was recorded, the outcome that
+/// earned it. Shared by `tokensave_search` and each query of
+/// `tokensave_search_batch` (#1336), so both follow one policy.
+async fn search_with_fallback(
+    cg: &TokenSave,
+    args: &Value,
+    query: &str,
+    scope_prefix: Option<&str>,
+    session: Option<&SessionState>,
+    batch: bool,
+) -> (
+    Result<ToolResult>,
+    Option<crate::search_fallback::SearchOutcome>,
+) {
+    use crate::search_fallback::{RetryDecision, SearchFallback};
+
     let fallback = SearchFallback::new(crate::config::get_tokensave_dir(cg.project_root()));
     let mut attempt = 1;
     loop {
-        let mut result = search_one(cg, &args, scope_prefix, session, false).await;
+        let result = search_one(cg, args, scope_prefix, session, batch).await;
         let outcome = search_outcome(&result);
         let now = std::time::SystemTime::now();
         if let Ok(RetryDecision::Retry { delay }) = fallback.retry(outcome, attempt, now) {
@@ -107,19 +140,10 @@ pub(super) async fn handle_search(
             crate::debug_log::Level::Debug,
             "search",
             "fallback_outcome",
-            || json!({ "outcome": format!("{outcome:?}"), "attempts": attempt }),
+            || json!({ "outcome": format!("{outcome:?}"), "attempts": attempt, "batch": batch }),
         );
-        match fallback.record(None, &query, outcome, now) {
-            Ok(recorded) if recorded.granted => {
-                let text_format = args
-                    .get("format")
-                    .and_then(Value::as_str)
-                    .is_none_or(|f| f == "text");
-                if let (Ok(output), true) = (&mut result, text_format) {
-                    append_fallback_note(output, outcome);
-                }
-            }
-            Ok(_) => {}
+        let granted = match fallback.record(None, query, outcome, now) {
+            Ok(recorded) => recorded.granted.then_some(outcome),
             Err(error) => {
                 crate::debug_log::event(
                     crate::debug_log::Level::Warn,
@@ -127,9 +151,10 @@ pub(super) async fn handle_search(
                     "fallback_state_error",
                     || json!({ "kind": format!("{:?}", error.kind()) }),
                 );
+                None
             }
-        }
-        return result;
+        };
+        return (result, granted);
     }
 }
 
@@ -148,15 +173,20 @@ fn search_outcome(result: &Result<ToolResult>) -> crate::search_fallback::Search
     }
 }
 
-/// Tell the agent the native search it now needs is allowed, and that the
-/// allowance covers this query only.
-fn append_fallback_note(output: &mut ToolResult, outcome: crate::search_fallback::SearchOutcome) {
+/// Why a search earned a native-search grant, as the fallback note says it.
+fn fallback_reason(outcome: crate::search_fallback::SearchOutcome) -> &'static str {
     use crate::search_fallback::SearchOutcome;
-    let why = match outcome {
+    match outcome {
         SearchOutcome::Empty => "found no match for this query",
         SearchOutcome::Unsupported => "cannot answer this query",
         _ => "failed on this query",
-    };
+    }
+}
+
+/// Tell the agent the native search it now needs is allowed, and that the
+/// allowance covers this query only.
+fn append_fallback_note(output: &mut ToolResult, outcome: crate::search_fallback::SearchOutcome) {
+    let why = fallback_reason(outcome);
     if let Some(text) = output.value["content"][0]["text"].as_str() {
         let note = format!(
             "{text}\nfallback: tokensave {why}. One native grep/rg for this same query is \
@@ -164,6 +194,34 @@ fn append_fallback_note(output: &mut ToolResult, outcome: crate::search_fallback
         );
         output.value["content"][0]["text"] = json!(note);
     }
+}
+
+/// The per-query fallback notes of a batch (#1336), one line per query that
+/// earned a grant, or `None` when every query was answered.
+///
+/// Sent as a separate text item, so the batch's JSON document in the first
+/// item stays byte-for-byte what it was.
+fn batch_fallback_notes(
+    granted: &[(String, crate::search_fallback::SearchOutcome)],
+) -> Option<String> {
+    use std::fmt::Write as _;
+
+    if granted.is_empty() {
+        return None;
+    }
+    let mut notes = String::new();
+    for (query, outcome) in granted {
+        // Writing to a `String` cannot fail.
+        let _ = writeln!(
+            notes,
+            "fallback: for query {}, tokensave {}. One native grep/rg for this same query \
+             is allowed.",
+            json!(query),
+            fallback_reason(*outcome)
+        );
+    }
+    notes.push_str("Use tokensave again for every other query.\n");
+    Some(notes)
 }
 
 pub(super) async fn handle_search_batch(
@@ -190,6 +248,7 @@ pub(super) async fn handle_search_batch(
     let group_budget = super::super::MAX_RESPONSE_CHARS / (queries.len() + 1);
     let mut results = Vec::with_capacity(queries.len());
     let mut touched_files = HashSet::new();
+    let mut granted = Vec::new();
     for query in queries {
         let Some(query) = query
             .as_str()
@@ -201,7 +260,15 @@ pub(super) async fn handle_search_batch(
             continue;
         };
         args["query"] = json!(query);
-        let found = search_one(cg, &args, scope_prefix, session, true).await;
+        // Each query follows the single-search fallback policy on its own: a
+        // hit leaves no grant, and a non-hit grants that query only (#1336).
+        let (found, outcome) =
+            search_with_fallback(cg, &args, query, scope_prefix, session, true).await;
+        if let Some(outcome) = outcome {
+            if !granted.iter().any(|(seen, _)| seen == query) {
+                granted.push((query.to_owned(), outcome));
+            }
+        }
         let mut group = match found {
             Ok(output) => {
                 touched_files.extend(output.touched_files);
@@ -229,10 +296,13 @@ pub(super) async fn handle_search_batch(
     }
     let mut touched_files: Vec<_> = touched_files.into_iter().collect();
     touched_files.sort_unstable();
+    let mut content =
+        vec![json!({ "type": "text", "text": json!({ "results": results }).to_string() })];
+    if let Some(notes) = batch_fallback_notes(&granted) {
+        content.push(json!({ "type": "text", "text": notes }));
+    }
     Ok(ToolResult {
-        value: json!({
-            "content": [{ "type": "text", "text": json!({ "results": results }).to_string() }]
-        }),
+        value: json!({ "content": content }),
         touched_files,
     })
 }
@@ -2938,5 +3008,32 @@ mod context_argument_tests {
         ] {
             assert!(context_task(&args).is_err_and(|error| error.to_string().contains(expected)));
         }
+    }
+}
+
+#[cfg(test)]
+mod batch_fallback_tests {
+    use super::batch_fallback_notes;
+    use crate::search_fallback::SearchOutcome;
+
+    #[test]
+    fn notes_name_each_query_and_its_reason() {
+        assert_eq!(batch_fallback_notes(&[]), None);
+        let notes = batch_fallback_notes(&[
+            ("a\"b".to_string(), SearchOutcome::Empty),
+            ("c".to_string(), SearchOutcome::Unsupported),
+            ("d".to_string(), SearchOutcome::TransientError),
+        ])
+        .unwrap_or_default();
+        assert!(
+            notes.contains("query \"a\\\"b\", tokensave found no match"),
+            "{notes}"
+        );
+        assert!(
+            notes.contains("query \"c\", tokensave cannot answer"),
+            "{notes}"
+        );
+        assert!(notes.contains("query \"d\", tokensave failed"), "{notes}");
+        assert!(notes.ends_with("Use tokensave again for every other query.\n"));
     }
 }
