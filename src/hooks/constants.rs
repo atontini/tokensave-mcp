@@ -1,7 +1,19 @@
-//! Phrase tables for the Agent/Task prompt classifier in `hooks.rs`.
+//! Named values for the hook handlers in `hooks.rs`: the phrase tables of
+//! the Agent/Task prompt classifier, and the prompt-submit deadline.
 //!
-//! All entries are lowercase: the classifier lowercases the prompt (ASCII)
-//! before matching.
+//! All phrase entries are lowercase: the classifier lowercases the prompt
+//! (ASCII) before matching.
+
+use std::time::Duration;
+
+/// Longest time a prompt-submit hook waits for its local-counter reset
+/// before it gives up and returns (#1389). Agents discard the output of a
+/// hook that overruns their own timeout (30 s in Claude Code), and a busy
+/// database can otherwise hold the hook for SQLite's two-minute busy timeout.
+pub(super) const PROMPT_SUBMIT_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Name of the thread that runs a bounded local-counter reset.
+pub(super) const COUNTER_RESET_THREAD_NAME: &str = "tokensave-counter-reset";
 
 /// Phrases that only describe code research, so they redirect an untyped
 /// agent on their own.

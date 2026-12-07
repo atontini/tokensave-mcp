@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -18,7 +19,10 @@ mod codex_claim;
 mod constants;
 mod powershell;
 
-use constants::{CODE_CONTEXT_WORDS, CODE_RESEARCH_PHRASES, GENERIC_EXPLORATION_PHRASES};
+use constants::{
+    CODE_CONTEXT_WORDS, CODE_RESEARCH_PHRASES, COUNTER_RESET_THREAD_NAME,
+    GENERIC_EXPLORATION_PHRASES, PROMPT_SUBMIT_DEADLINE,
+};
 
 const TOKENSAVE_RESEARCH_BLOCK_REASON: &str = "STOP: Use tokensave MCP tools \
 (tokensave_context, tokensave_search, tokensave_callees, tokensave_callers, \
@@ -3343,11 +3347,60 @@ fn collect_strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
 /// `UserPromptSubmit` hook handler: resets the per-session local counter.
 ///
 /// Token savings are now reported inline in each MCP tool response,
-/// so this hook only needs to reset the counter for the new turn.
+/// so this hook only needs to reset the counter for the new turn. The reset
+/// is best effort and bounded by [`PROMPT_SUBMIT_DEADLINE`] (#1389).
 pub async fn hook_prompt_submit() {
     let project_path = crate::config::resolve_path_with_discovery(None);
-    if let Ok(cg) = crate::tokensave::TokenSave::open(&project_path).await {
-        let _ = cg.reset_local_counter().await;
+    reset_local_counter_within(project_path, PROMPT_SUBMIT_DEADLINE).await;
+}
+
+/// Outcome of a bounded local-counter reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CounterReset {
+    /// The counter was reset to zero.
+    Done,
+    /// The project could not be opened or the write failed.
+    Failed,
+    /// The deadline passed first; the reset was abandoned.
+    TimedOut,
+}
+
+/// Resets the project-local token counter, waiting at most `deadline`.
+///
+/// Opening a project and writing to it can wait on SQLite's busy timeout
+/// (two minutes) while another process holds the write lock, for example a
+/// long sync. Agents run prompt hooks with a short timeout of their own and
+/// discard the output of a hook that overruns it (#1389), so the reset fails
+/// open instead: it runs on a dedicated thread with its own runtime, and the
+/// hook returns when the deadline passes. The abandoned thread ends with the
+/// short-lived hook process; an interrupted SQLite write is rolled back.
+async fn reset_local_counter_within(project_root: PathBuf, deadline: Duration) -> CounterReset {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name(COUNTER_RESET_THREAD_NAME.to_string())
+        .spawn(move || {
+            let outcome = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(async {
+                    match crate::tokensave::TokenSave::open(&project_root).await {
+                        Ok(cg) if cg.reset_local_counter().await.is_ok() => CounterReset::Done,
+                        _ => CounterReset::Failed,
+                    }
+                }),
+                Err(_) => CounterReset::Failed,
+            };
+            // The receiver is gone once the deadline has passed.
+            let _ = sender.send(outcome);
+        });
+    if spawned.is_err() {
+        return CounterReset::Failed;
+    }
+    match tokio::time::timeout(deadline, receiver).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_)) => CounterReset::Failed,
+        Err(_) => CounterReset::TimedOut,
     }
 }
 
@@ -3380,9 +3433,7 @@ async fn reset_counter_for_kiro_event(event_json: &str) {
     let Some(project_root) = kiro_project_root(event_json) else {
         return;
     };
-    if let Ok(cg) = crate::tokensave::TokenSave::open(&project_root).await {
-        let _ = cg.reset_local_counter().await;
-    }
+    reset_local_counter_within(project_root, PROMPT_SUBMIT_DEADLINE).await;
 }
 
 async fn sync_for_kiro_event(event_json: &str) -> crate::errors::Result<()> {
@@ -4121,5 +4172,81 @@ mod antigravity_guardrail_tests {
             SystemTime::now(),
         );
         assert_eq!(decision(&grep_after_recovery, &env)["decision"], "allow");
+    }
+}
+
+#[cfg(test)]
+mod prompt_submit_deadline_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::tokensave::TokenSave;
+    use std::time::Instant;
+
+    /// Deadline used while another connection holds the write lock: long
+    /// enough to show the reset is waiting, far below the busy timeout.
+    const HELD_LOCK_DEADLINE: Duration = Duration::from_millis(300);
+    /// Upper bound for a reset that gives up at `HELD_LOCK_DEADLINE`.
+    const HELD_LOCK_RETURN_BOUND: Duration = Duration::from_secs(5);
+    /// Counter value written before a reset, so the reset is observable.
+    const STARTING_COUNTER: u64 = 5;
+
+    async fn project_with_counter() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cg = TokenSave::init(dir.path()).await.expect("init project");
+        cg.add_local_counter(STARTING_COUNTER)
+            .await
+            .expect("set counter");
+        let db_path = cg.db_path().clone();
+        drop(cg);
+        (dir, db_path)
+    }
+
+    #[tokio::test]
+    async fn reset_clears_the_counter_when_the_database_is_free() {
+        let (dir, _) = project_with_counter().await;
+
+        let outcome =
+            reset_local_counter_within(dir.path().to_path_buf(), PROMPT_SUBMIT_DEADLINE).await;
+
+        assert_eq!(outcome, CounterReset::Done);
+        let cg = TokenSave::open(dir.path()).await.expect("reopen project");
+        assert_eq!(cg.get_local_counter().await.expect("read counter"), 0);
+    }
+
+    #[tokio::test]
+    async fn reset_gives_up_at_the_deadline_while_the_write_lock_is_held() {
+        let (dir, db_path) = project_with_counter().await;
+        let holder = libsql::Builder::new_local(&db_path)
+            .build()
+            .await
+            .expect("open lock holder");
+        let conn = holder.connect().expect("connect lock holder");
+        conn.execute("BEGIN IMMEDIATE", ())
+            .await
+            .expect("take write lock");
+
+        let started = Instant::now();
+        let outcome =
+            reset_local_counter_within(dir.path().to_path_buf(), HELD_LOCK_DEADLINE).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(outcome, CounterReset::TimedOut);
+        assert!(
+            elapsed < HELD_LOCK_RETURN_BOUND,
+            "reset returned after {elapsed:?}, deadline was {HELD_LOCK_DEADLINE:?}"
+        );
+        conn.execute("ROLLBACK", ())
+            .await
+            .expect("release write lock");
+    }
+
+    #[tokio::test]
+    async fn reset_fails_open_without_a_project() {
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        let outcome =
+            reset_local_counter_within(dir.path().to_path_buf(), PROMPT_SUBMIT_DEADLINE).await;
+
+        assert_eq!(outcome, CounterReset::Failed);
     }
 }
