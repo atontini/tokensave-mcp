@@ -3916,6 +3916,15 @@ impl McpServer {
                         }
                     }
 
+                    // A build of the selected project is that graph's own
+                    // state, so it is reported here too
+                    // (tokensave-dev/tokensave-cli#1385).
+                    if super::index_build::applies_to(tool_name)
+                        && crate::tokensave::sync_in_progress(selected.cg.project_root())
+                    {
+                        super::index_build::annotate(&mut result.value);
+                    }
+
                     crate::memstats::record(tool_name);
                     return JsonRpcResponse::success(id, result.value);
                 }
@@ -4056,6 +4065,14 @@ impl McpServer {
                     {
                         content.insert(0, json!({"type": "text", "text": &warning}));
                     }
+                }
+
+                // Warn while another process holds the sync lock: the graph
+                // may still be missing symbols (tokensave-dev/tokensave-cli#1385).
+                if super::index_build::applies_to(tool_name)
+                    && crate::tokensave::sync_in_progress(cg.project_root())
+                {
+                    super::index_build::annotate(&mut result.value);
                 }
 
                 // Check overall index age (warn if older than 1 hour).
@@ -4897,5 +4914,110 @@ mod redundancy_checkout_refusal_tests {
             selected_redundancy_checkout_refusal("/repo", Some("main"), Some("main"), false),
             None
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "test setup failures should abort the test"
+)]
+mod index_build_tests {
+    use super::*;
+
+    async fn indexed_project(root: &std::path::Path) -> TokenSave {
+        std::fs::create_dir_all(root.join("src")).expect("create src");
+        std::fs::write(root.join("src").join("lib.rs"), "pub fn f() {}\n").expect("write source");
+        let cg = TokenSave::init(root).await.expect("init project");
+        cg.index_all().await.expect("index project");
+        cg
+    }
+
+    async fn call_files(server: &Arc<McpServer>) -> Value {
+        call_files_with(server, json!({})).await
+    }
+
+    async fn call_files_with(server: &Arc<McpServer>, arguments: Value) -> Value {
+        let request: JsonRpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "tokensave_files", "arguments": arguments}
+        }))
+        .expect("valid request");
+        let response = Box::pin(server.handle_request(&request))
+            .await
+            .expect("a response");
+        serde_json::to_value(response).expect("serializable response")["result"].clone()
+    }
+
+    /// tokensave-dev/tokensave-cli#1385: a result served while another
+    /// process holds the sync lock says the index may be incomplete.
+    #[tokio::test]
+    async fn results_are_marked_while_the_index_is_being_built() {
+        let dir = tempfile::tempdir().expect("temp project");
+        let server = McpServer::new(indexed_project(dir.path()).await, None).await;
+
+        let building = {
+            let _lock =
+                crate::tokensave::try_acquire_sync_lock(dir.path()).expect("take the sync lock");
+            call_files(&server).await
+        };
+        assert_eq!(
+            building["content"][0]["text"],
+            super::super::index_build::WARNING,
+            "{building}"
+        );
+        assert_eq!(
+            building["_meta"][super::super::index_build::RESULT_META_KEY],
+            true
+        );
+
+        let idle = call_files(&server).await;
+        assert!(
+            idle["_meta"]
+                .get(super::super::index_build::RESULT_META_KEY)
+                .is_none(),
+            "{idle}"
+        );
+        assert_ne!(
+            idle["content"][0]["text"],
+            super::super::index_build::WARNING
+        );
+        server.shutdown().await;
+    }
+
+    /// A build of a project selected with `graph_root` marks that result too.
+    #[tokio::test]
+    async fn selected_graph_results_are_marked_while_it_is_being_built() {
+        let start = tempfile::tempdir().expect("start project");
+        let other = tempfile::tempdir().expect("selected project");
+        let server = McpServer::new(indexed_project(start.path()).await, None).await;
+        drop(indexed_project(other.path()).await);
+        let root = other.path().to_string_lossy().into_owned();
+
+        let building = {
+            let _lock =
+                crate::tokensave::try_acquire_sync_lock(other.path()).expect("take the sync lock");
+            call_files_with(&server, json!({ "graph_root": root })).await
+        };
+        assert_eq!(
+            building["content"][0]["text"],
+            super::super::index_build::WARNING,
+            "{building}"
+        );
+        assert_eq!(
+            building["_meta"][super::super::index_build::RESULT_META_KEY],
+            true
+        );
+
+        let idle = call_files_with(&server, json!({ "graph_root": root })).await;
+        assert!(
+            idle["_meta"]
+                .get(super::super::index_build::RESULT_META_KEY)
+                .is_none(),
+            "{idle}"
+        );
+        server.shutdown().await;
     }
 }
