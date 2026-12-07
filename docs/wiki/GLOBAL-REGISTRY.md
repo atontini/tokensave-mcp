@@ -1,0 +1,44 @@
+# Global Registry
+
+`global_db` manages the user-level database at `~/.tokensave/global.db`
+(`global_db_path()`). It is shared by every project and every host on the
+machine.
+
+| Table | Content |
+|---|---|
+| `projects` | One row per indexed project: its database path and cumulative tokens saved. |
+| `savings_ledger` | One row per recorded tool call, for totals, daily history and per-tool breakdowns. |
+| `turns` | Agent turns imported by the CLI's session accounting: model, token counts, cost in USD, category and tools used. |
+| `parse_offsets` | How far each agent transcript has been read. |
+| `meta` | Database metadata. |
+
+## Uses
+
+- **Project discovery.** `serve` matches the working directory against
+  registered projects, and the server lists sibling projects so tools can pass
+  `graph_root` (see [Serving over stdio](SERVING.md#project-resolution)).
+- **Savings.** The server opens one `GlobalDb` and reuses it for the
+  per-call accounting task; it records each call with `record_savings`.
+  `sum_savings`, `savings_history` and `savings_by_tool` back the CLI's
+  reports.
+- **Cost.** `insert_turn` and the per-agent `upsert_*_turn` functions store
+  turns; the `*_since` queries aggregate them.
+
+Project keys go through `normalize_project_key`, so every spelling of one
+directory shares a row: relative forms and trailing separators are resolved,
+symlinks followed, and on Windows the verbatim `\\?\` prefix is stripped and the drive
+letter upper-cased.
+
+## Rules
+
+- Savings are best-effort. A write failure is reported, never fatal to a tool
+  call.
+- Set `TOKENSAVE_EPHEMERAL_PROJECT=1` for a process that must not register
+  its project, such as a throwaway benchmark index
+  (`project_registration_enabled()`).
+- Tests never touch the real file. `.cargo/config.toml` points `HOME` and
+  `USERPROFILE` at `target/test-home`, and `home_isolation_tests` fails if
+  that sandbox is not in effect.
+
+The user-facing view of this data is
+[Token Tracking and Cost](https://github.com/tokensave-dev/tokensave-cli/blob/master/docs/guide/TOKEN-TRACKING.md).

@@ -64,7 +64,12 @@ behaviour is off, so this crate never reaches the network on its own.
 
 ## Documentation
 
-This README and the rustdoc cover the crate API for hosts and plugins.
+The [wiki](https://github.com/tokensave-dev/tokensave-mcp/wiki) documents this
+crate for hosts, plugin authors and contributors: architecture, serving,
+tools, hooks, the global registry, host services, and the release process.
+Its source is [`docs/wiki/`](docs/wiki/README.md); the wiki is regenerated
+from it on every push to `main`, so edit those files, not the wiki.
+
 User documentation for the behavior this crate implements lives in the
 TokenSave CLI user guide, published as the [CLI wiki](https://github.com/tokensave-dev/tokensave-cli/wiki):
 
@@ -75,7 +80,8 @@ TokenSave CLI user guide, published as the [CLI wiki](https://github.com/tokensa
 - [Token Tracking and Cost](https://github.com/tokensave-dev/tokensave-cli/blob/master/docs/guide/TOKEN-TRACKING.md): the savings ledger in
   `~/.tokensave/global.db`.
 
-This repository has no wiki of its own; do not add user guide pages here.
+Do not add user guide pages to this repository's wiki: they belong in the CLI
+guide.
 
 ## Installation
 
