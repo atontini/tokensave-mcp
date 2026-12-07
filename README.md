@@ -62,6 +62,21 @@ tokensave_mcp::host_services::install(Box::new(MyHostServices));
 A process that registers none gets `NoHostServices`: every network-backed
 behaviour is off, so this crate never reaches the network on its own.
 
+## Documentation
+
+This README and the rustdoc cover the crate API for hosts and plugins.
+User documentation for the behavior this crate implements lives in the
+TokenSave CLI user guide, published as the [CLI wiki](https://github.com/tokensave-dev/tokensave-cli/wiki):
+
+- [MCP Tools](https://github.com/tokensave-dev/tokensave-cli/blob/master/docs/guide/MCP-TOOLS.md): the tools, their arguments and input
+  schemas, tool listing and graph selection.
+- [Agent Integrations](https://github.com/tokensave-dev/tokensave-cli/blob/master/docs/guide/AGENT-INTEGRATIONS.md): hook guidance and the
+  native-search fallback, as installed by the CLI.
+- [Token Tracking and Cost](https://github.com/tokensave-dev/tokensave-cli/blob/master/docs/guide/TOKEN-TRACKING.md): the savings ledger in
+  `~/.tokensave/global.db`.
+
+This repository has no wiki of its own; do not add user guide pages here.
+
 ## Installation
 
 ```toml

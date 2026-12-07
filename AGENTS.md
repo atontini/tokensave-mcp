@@ -66,6 +66,20 @@ Rules:
 - When it is unclear whether a change belongs here, in tokensave-core or in
   tokensave-cli, ask the maintainer before implementing it.
 
+## User documentation lives in tokensave-cli
+
+The user guide for the behavior of this crate (MCP tools, their arguments and
+input schemas, hook decisions, the savings ledger) is `docs/guide/` in
+tokensave-cli, published as the [CLI wiki](https://github.com/tokensave-dev/tokensave-cli/wiki). This repository keeps only
+API and developer documentation: `README.md` and rustdoc.
+
+- Do not add user guide pages or a wiki here.
+- When a change here adds, removes or changes user-visible behavior, open a
+  pull request in tokensave-cli that updates the affected `docs/guide/`
+  pages, usually the one that updates the exact `tokensave-mcp` version. Link
+  the two pull requests, and describe the user-visible change in this
+  repository's pull request description so the CLI update can document it.
+
 ## Releases are published to crates.io only
 
 crates.io is the single source of truth for tokensave-mcp releases.
