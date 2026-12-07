@@ -1186,7 +1186,10 @@ fn def_callees() -> ToolDefinition {
          concrete impl methods reachable through that trait are also \
          returned, tagged with `dispatch_via_trait: true` and a `dispatch_from` \
          pointing at the trait method. Pass `resolve_dispatch: false` to \
-         disable this behaviour and get only direct call edges. Pass `node_id`, \
+         disable this behaviour and get only direct call edges. For a type \
+         (class, struct, interface, trait) the callees are its members' \
+         outgoing calls, each naming the calling members under `via`. \
+         Pass `node_id`, \
          or `symbol` to name the target directly: each match is answered in its \
          own group (`symbol`, `match_count`, `matches[]` with the callees under \
          `callees`), up to `max_matches`.",

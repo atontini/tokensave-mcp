@@ -1789,15 +1789,30 @@ pub(super) async fn handle_callees(
     let (output, touched_files) = match target {
         Target::NodeId(node_id) => {
             let _target = require_existing_node(cg, &node_id, session).await?;
-            let items = callee_items(cg, &[node_id], max_depth, resolve_dispatch).await?;
-            single_node_list("callees", items, limit)
+            let callees = callee_items(cg, &[node_id], max_depth, resolve_dispatch).await?;
+            match callees.members {
+                // A type answers with an object, so it can say where its
+                // callees come from.
+                Some(members) => {
+                    let mut body = symbol_target::capped_list("callees", callees.items, limit);
+                    members.annotate(&mut body);
+                    let mut files = Vec::new();
+                    push_item_files(body.get("callees"), &mut files);
+                    let files = unique_file_paths(files.iter().map(String::as_str));
+                    (Value::Object(body), files)
+                }
+                None => single_node_list("callees", callees.items, limit),
+            }
         }
         Target::Symbol(matches) => {
             let mut bodies = Vec::with_capacity(matches.answered.len());
             let mut files = Vec::new();
             for group in &matches.answered {
-                let items = callee_items(cg, &group.ids(), max_depth, resolve_dispatch).await?;
-                let body = symbol_target::capped_list("callees", items, limit);
+                let callees = callee_items(cg, &group.ids(), max_depth, resolve_dispatch).await?;
+                let mut body = symbol_target::capped_list("callees", callees.items, limit);
+                if let Some(members) = callees.members {
+                    members.annotate(&mut body);
+                }
                 push_item_files(body.get("callees"), &mut files);
                 bodies.push(body);
             }
@@ -1815,17 +1830,88 @@ pub(super) async fn handle_callees(
     })
 }
 
-/// Callees of every node in `node_ids` (one node, or a group of overloads),
-/// each callee listed once.
+/// Most members of a type whose callees `tokensave_callees` combines (#1234).
+/// Each member costs one call-graph traversal, so the limit bounds the work
+/// for a very large type; the response reports the members it left out.
+const MAX_AGGREGATED_MEMBERS: usize = 200;
+
+/// Explains a type's callee list, which comes from its members (#1234).
+const MEMBER_CALLEES_NOTE: &str = "Call edges are recorded on methods, not on types. These are \
+    the outgoing calls of the type's members (all partial declarations included) up to \
+    max_depth, each callee listed once; `via` names the members whose calls reach it. Calls \
+    between members of the same type are left out.";
+
+/// Callees listed for a target, and, when the target is a type, the members
+/// they were combined from.
+struct CalleeList {
+    items: Vec<Value>,
+    members: Option<MemberAggregation>,
+}
+
+/// How the callees of a type were found: through its members (#1234).
+struct MemberAggregation {
+    /// Members whose callees were combined.
+    used: usize,
+    /// Members left out past [`MAX_AGGREGATED_MEMBERS`].
+    skipped: usize,
+}
+
+impl MemberAggregation {
+    /// Adds the type-level fields to a callee list body.
+    fn annotate(&self, body: &mut Map<String, Value>) {
+        body.insert("aggregated_from_members".to_string(), json!(self.used));
+        if self.skipped > 0 {
+            body.insert("members_skipped".to_string(), json!(self.skipped));
+        }
+        body.insert("note".to_string(), json!(MEMBER_CALLEES_NOTE));
+    }
+}
+
+/// Whether the calls of a node of this kind are recorded on its members
+/// rather than on the node itself, so its callees are its members' callees.
+fn calls_live_on_members(kind: &NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Class
+            | NodeKind::Struct
+            | NodeKind::Interface
+            | NodeKind::Trait
+            | NodeKind::Impl
+            | NodeKind::Enum
+            | NodeKind::Union
+            | NodeKind::InnerClass
+            | NodeKind::InterfaceType
+            | NodeKind::CaseClass
+            | NodeKind::DataClass
+            | NodeKind::SealedClass
+            | NodeKind::ScalaObject
+            | NodeKind::CompanionObject
+            | NodeKind::KotlinObject
+    )
+}
+
+/// Callees of every node in `node_ids` (one node, or a group of overloads or
+/// partial declarations), each callee listed once. A type contributes the
+/// callees of its members.
 async fn callee_items(
     cg: &TokenSave,
     node_ids: &[String],
     max_depth: usize,
     resolve_dispatch: bool,
-) -> Result<Vec<Value>> {
+) -> Result<CalleeList> {
     let mut items: Vec<Value> = Vec::new();
     let mut listed: HashSet<String> = HashSet::new();
+    let mut types: Vec<String> = Vec::new();
     for node_id in node_ids {
+        let node = cg.get_node(node_id).await?;
+        if let Some(node) = node.filter(|node| calls_live_on_members(&node.kind)) {
+            for id in partial_declarations(cg, &node).await? {
+                if !types.contains(&id) {
+                    types.push(id);
+                }
+            }
+            continue;
+        }
         for item in callee_items_for(cg, node_id, max_depth, resolve_dispatch).await? {
             let id = item["node_id"].as_str().unwrap_or_default().to_string();
             if listed.insert(id) {
@@ -1833,7 +1919,118 @@ async fn callee_items(
             }
         }
     }
-    Ok(items)
+    if types.is_empty() {
+        return Ok(CalleeList {
+            items,
+            members: None,
+        });
+    }
+    let (member_items, members) =
+        member_callee_items(cg, &types, max_depth, resolve_dispatch).await?;
+    for item in member_items {
+        let id = item["node_id"].as_str().unwrap_or_default().to_string();
+        if listed.insert(id) {
+            items.push(item);
+        }
+    }
+    Ok(CalleeList {
+        items,
+        members: Some(members),
+    })
+}
+
+/// Keyword that marks one declaration of a type split across several (C#
+/// `partial class`, for example).
+const PARTIAL_KEYWORD: &str = "partial";
+
+/// The type's qualified name without the `<file>::` prefix, which differs
+/// between the declarations of one partial type. `None` for a type whose
+/// signature does not declare it partial.
+fn partial_type_key(node: &Node) -> Option<&str> {
+    let signature = node.signature.as_deref()?;
+    if !signature
+        .split_whitespace()
+        .any(|word| word == PARTIAL_KEYWORD)
+    {
+        return None;
+    }
+    let file_prefix = format!("{}::", node.file_path);
+    Some(
+        node.qualified_name
+            .strip_prefix(&file_prefix)
+            .unwrap_or(&node.qualified_name),
+    )
+}
+
+/// The ids of every declaration of `node`'s type: `node` itself, plus, for a
+/// partial type, the other partial declarations with the same name, kind and
+/// qualified name, so their members count as one type's (#1234).
+async fn partial_declarations(cg: &TokenSave, node: &Node) -> Result<Vec<String>> {
+    let mut ids = vec![node.id.clone()];
+    let Some(key) = partial_type_key(node) else {
+        return Ok(ids);
+    };
+    for other in cg.get_nodes_by_name(&node.name).await? {
+        if other.id != node.id && other.kind == node.kind && partial_type_key(&other) == Some(key) {
+            ids.push(other.id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Callees of the members of the types in `type_ids` (#1234), each listed
+/// once with the names of the members that call it under `via`. A callee
+/// that is one of those types or their members is internal and left out.
+/// Nested types are not counted as members: their calls belong to them.
+async fn member_callee_items(
+    cg: &TokenSave,
+    type_ids: &[String],
+    max_depth: usize,
+    resolve_dispatch: bool,
+) -> Result<(Vec<Value>, MemberAggregation)> {
+    let mut members: Vec<Node> = cg
+        .db()
+        .get_children_of_many(type_ids)
+        .await?
+        .into_iter()
+        .filter(|member| !calls_live_on_members(&member.kind))
+        .collect();
+    let internal: HashSet<String> = members
+        .iter()
+        .map(|member| member.id.clone())
+        .chain(type_ids.iter().cloned())
+        .collect();
+    let skipped = members.len().saturating_sub(MAX_AGGREGATED_MEMBERS);
+    members.truncate(MAX_AGGREGATED_MEMBERS);
+
+    let mut items: Vec<Value> = Vec::new();
+    let mut position: HashMap<String, usize> = HashMap::new();
+    for member in &members {
+        for mut item in callee_items_for(cg, &member.id, max_depth, resolve_dispatch).await? {
+            let id = item["node_id"].as_str().unwrap_or_default().to_string();
+            if internal.contains(&id) {
+                continue;
+            }
+            if let Some(&index) = position.get(&id) {
+                if let Some(via) = items[index]["via"].as_array_mut() {
+                    if !via.iter().any(|name| name.as_str() == Some(&member.name)) {
+                        via.push(json!(member.name));
+                    }
+                }
+            } else {
+                item["via"] = json!([member.name]);
+                position.insert(id, items.len());
+                items.push(item);
+            }
+        }
+    }
+    Ok((
+        items,
+        MemberAggregation {
+            used: members.len(),
+            skipped,
+        },
+    ))
 }
 
 /// Callees of one node, as `tokensave_callees` lists them.
@@ -3132,5 +3329,182 @@ mod batch_fallback_tests {
                 .unwrap_or_default()
                 .contains("index: building")
         );
+    }
+}
+
+#[cfg(test)]
+mod type_callees_tests {
+    //! `tokensave_callees` on a type lists its members' outgoing calls (#1234).
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    const SERVICE: &str = "class Service {
+    void load() {
+        Util.log();
+        prepare();
+    }
+    void prepare() {
+        Util.log();
+        Repo.save();
+    }
+}
+";
+    const UTIL: &str = "class Util {
+    static void log() {}
+}
+";
+    const REPO: &str = "class Repo {
+    static void save() {}
+}
+";
+
+    async fn indexed() -> (tempfile::TempDir, TokenSave) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("Service.java"), SERVICE).unwrap();
+        std::fs::write(tmp.path().join("Util.java"), UTIL).unwrap();
+        std::fs::write(tmp.path().join("Repo.java"), REPO).unwrap();
+        let cg = TokenSave::init(tmp.path()).await.unwrap();
+        cg.index_all().await.unwrap();
+        (tmp, cg)
+    }
+
+    async fn callees(cg: &TokenSave, args: Value) -> Value {
+        let result = handle_callees(cg, args, None, None).await.unwrap();
+        let text = result.value["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn names(list: &Value) -> Vec<String> {
+        let mut names: Vec<String> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn a_class_lists_its_members_external_callees() {
+        let (_tmp, cg) = indexed().await;
+        let class = cg
+            .get_nodes_by_name("Service")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|node| node.kind == NodeKind::Class)
+            .expect("Service class indexed");
+
+        let body = callees(&cg, json!({ "node_id": class.id })).await;
+
+        assert_eq!(body["aggregated_from_members"], 2, "{body:#}");
+        assert!(body["note"].as_str().is_some_and(|n| n.contains("members")));
+        assert_eq!(
+            names(&body["callees"]),
+            ["log", "save"],
+            "internal calls (prepare) are left out: {body:#}"
+        );
+        let log = body["callees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == "log")
+            .unwrap();
+        let mut via: Vec<&str> = log["via"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        via.sort_unstable();
+        assert_eq!(
+            via,
+            ["load", "prepare"],
+            "log is listed once with both callers"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_class_symbol_group_carries_the_aggregation() {
+        let (_tmp, cg) = indexed().await;
+
+        let body = callees(&cg, json!({ "symbol": "Service" })).await;
+
+        let group = &body["matches"][0];
+        assert_eq!(group["aggregated_from_members"], 2, "{body:#}");
+        assert_eq!(names(&group["callees"]), ["log", "save"]);
+    }
+
+    #[tokio::test]
+    async fn a_method_keeps_its_plain_list() {
+        let (_tmp, cg) = indexed().await;
+        let method = cg
+            .get_nodes_by_name("prepare")
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("prepare indexed");
+
+        let body = callees(&cg, json!({ "node_id": method.id })).await;
+
+        assert!(
+            body.is_array(),
+            "a method answers with a plain list: {body:#}"
+        );
+        assert_eq!(names(&body), ["log", "save"]);
+    }
+
+    #[tokio::test]
+    async fn partial_declarations_count_as_one_type() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(tmp.path().join(name), text).unwrap();
+        write(
+            "A1.cs",
+            "static partial class Svc { static void One() { Util.Log(); } }\n",
+        );
+        write(
+            "A2.cs",
+            "static partial class Svc { static void Two() { Repo.Save(); One(); } }\n",
+        );
+        write(
+            "U.cs",
+            "static class Util { public static void Log() {} }\n\
+             static class Repo { public static void Save() {} }\n",
+        );
+        let cg = TokenSave::init(tmp.path()).await.unwrap();
+        cg.index_all().await.unwrap();
+
+        let body = callees(&cg, json!({ "symbol": "Svc" })).await;
+
+        let groups = body["matches"].as_array().unwrap();
+        assert_eq!(groups.len(), 2, "one group per declaration: {body:#}");
+        for group in groups {
+            assert_eq!(group["aggregated_from_members"], 2, "{body:#}");
+            assert_eq!(
+                names(&group["callees"]),
+                ["Log", "Save"],
+                "One is a member of the same type: {body:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_class_without_member_calls_says_so() {
+        let (_tmp, cg) = indexed().await;
+        let class = cg
+            .get_nodes_by_name("Repo")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|node| node.kind == NodeKind::Class)
+            .expect("Repo class indexed");
+
+        let body = callees(&cg, json!({ "node_id": class.id })).await;
+
+        assert_eq!(body["count"], 0);
+        assert_eq!(body["aggregated_from_members"], 1);
+        assert!(body["note"].is_string(), "the empty result is explained");
     }
 }
