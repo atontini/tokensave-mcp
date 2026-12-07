@@ -12,8 +12,28 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # A release PR changes only the crate's own version in Cargo.toml and
+  # Cargo.lock. Its code was already tested when the changes it ships were
+  # merged, so the test and lint jobs are skipped for it. Any other change,
+  # including a dependency bump, runs every job.
+  changes:
+    name: Detect version-only change
+    runs-on: ubuntu-latest
+    outputs:
+      version_only: ${{ steps.check.outputs.version_only }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: check
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: bash .github/scripts/version-only.sh "$BASE" HEAD >> "$GITHUB_OUTPUT"
+
   test:
     name: Test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.version_only != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -27,6 +47,8 @@ jobs:
 
   lint:
     name: Format and lint
+    needs: changes
+    if: needs.changes.outputs.version_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -36,19 +58,21 @@ jobs:
 
   # Single required check for branch protection. A matrix job reports under
   # its expanded names (`Test (ubuntu-latest)`, ...), so require this job
-  # instead of each platform. No job above is conditional, so anything other
-  # than `success` (failure, cancelled or skipped) fails the check.
+  # instead of each platform. A failed or cancelled job fails the check. A
+  # skipped job fails it too, except test and lint on a version-only change.
   ci-ok:
     name: CI OK
     if: always()
-    needs: [test, lint]
+    needs: [changes, test, lint]
     runs-on: ubuntu-latest
     steps:
       - name: Fail unless every needed job succeeded
         if: >-
+          needs.changes.result != 'success' ||
           contains(needs.*.result, 'failure') ||
           contains(needs.*.result, 'cancelled') ||
-          contains(needs.*.result, 'skipped')
+          (contains(needs.*.result, 'skipped') &&
+           needs.changes.outputs.version_only != 'true')
         run: |
           echo 'needs: ${{ toJSON(needs) }}'
           exit 1
