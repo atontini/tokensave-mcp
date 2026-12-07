@@ -2,7 +2,7 @@
 name = "tokensave-mcp"
 # Versioned independently of the `tokensave` CLI and of `tokensave-core`.
 # While the API is unstable, releases are 0.x and a minor bump may break it.
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version = "1.95.0"
 description = "MCP server, agent hooks and project registry shared by the TokenSave CLI and native agent plugins"
@@ -23,7 +23,7 @@ name = "tokensave_mcp"
 [dependencies]
 # Language features are selected by the final binary (the CLI or a plugin),
 # which forwards them to tokensave-core.
-tokensave-core = { version = "=0.1.5", default-features = false }
+tokensave-core = { version = "=0.1.6", default-features = false }
 # Only the local-file engine (`core`); see the CLI manifest for #960.
 libsql = { version = "0.10.0", default-features = false, features = ["core"] }
 tree-sitter = "0.26"
