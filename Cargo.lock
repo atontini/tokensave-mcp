@@ -2465,6 +2465,7 @@ name = "tokensave-mcp"
 version = "0.2.3"
 dependencies = [
  "dekobon-tree-sitter-groovy",
+ "dunce",
  "gix",
  "glob",
  "hex",
