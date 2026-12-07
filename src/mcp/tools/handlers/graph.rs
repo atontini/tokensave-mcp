@@ -100,8 +100,9 @@ pub(super) async fn handle_search(
         // A call without `graph_root` searched this server's start project,
         // which is not the agent's project once the session has moved (#1352).
         let searched = args.get("graph_root").is_none().then(|| cg.project_root());
+        let index_building = crate::tokensave::sync_in_progress(cg.project_root());
         if let (Ok(output), true) = (&mut result, text_format) {
-            append_fallback_note(output, outcome, searched);
+            append_fallback_note(output, outcome, searched, index_building);
         }
     }
     result
@@ -192,25 +193,42 @@ fn append_fallback_note(
     output: &mut ToolResult,
     outcome: crate::search_fallback::SearchOutcome,
     searched: Option<&Path>,
+    index_building: bool,
 ) {
     if let Some(text) = output.value["content"][0]["text"].as_str() {
-        let note = format!("{text}\n{}", fallback_note(outcome, searched));
+        let note = format!(
+            "{text}\n{}",
+            fallback_note(outcome, searched, index_building)
+        );
         output.value["content"][0]["text"] = json!(note);
     }
 }
 
+/// Added to a fallback note while a sync or index build holds the project's
+/// sync lock: a miss may only mean the symbol is not indexed yet, and an
+/// agent that takes it as authoritative stops using tokensave
+/// (tokensave-dev/tokensave-cli#1385).
+const INDEX_BUILDING_NOTE: &str = "index: building. The index of this project is still being \
+     built or synced, so this result may be incomplete; search with tokensave again once it \
+     finishes.\n";
+
 /// The fallback note for one search. `searched` is the project a call without
 /// `graph_root` searched: an empty result there may only mean that the agent
 /// works in another indexed project, so the note names it (#1352).
+/// `index_building` adds [`INDEX_BUILDING_NOTE`].
 fn fallback_note(
     outcome: crate::search_fallback::SearchOutcome,
     searched: Option<&Path>,
+    index_building: bool,
 ) -> String {
     let why = fallback_reason(outcome);
     let mut note = format!(
         "fallback: tokensave {why}. One native grep/rg for this same query is allowed; use \
          tokensave again for the next, unrelated search.\n"
     );
+    if index_building {
+        note.push_str(INDEX_BUILDING_NOTE);
+    }
     if let (crate::search_fallback::SearchOutcome::Empty, Some(root)) = (outcome, searched) {
         // Writing to a `String` cannot fail.
         let _ = writeln!(
@@ -230,6 +248,7 @@ fn fallback_note(
 /// item stays byte-for-byte what it was.
 fn batch_fallback_notes(
     granted: &[(String, crate::search_fallback::SearchOutcome)],
+    index_building: bool,
 ) -> Option<String> {
     use std::fmt::Write as _;
 
@@ -248,6 +267,9 @@ fn batch_fallback_notes(
         );
     }
     notes.push_str("Use tokensave again for every other query.\n");
+    if index_building {
+        notes.push_str(INDEX_BUILDING_NOTE);
+    }
     Some(notes)
 }
 
@@ -325,7 +347,9 @@ pub(super) async fn handle_search_batch(
     touched_files.sort_unstable();
     let mut content =
         vec![json!({ "type": "text", "text": json!({ "results": results }).to_string() })];
-    if let Some(notes) = batch_fallback_notes(&granted) {
+    let index_building =
+        !granted.is_empty() && crate::tokensave::sync_in_progress(cg.project_root());
+    if let Some(notes) = batch_fallback_notes(&granted, index_building) {
         content.push(json!({ "type": "text", "text": notes }));
     }
     Ok(ToolResult {
@@ -3040,18 +3064,21 @@ mod context_argument_tests {
 
 #[cfg(test)]
 mod batch_fallback_tests {
-    use super::{batch_fallback_notes, fallback_note};
+    use super::{batch_fallback_notes, fallback_note, INDEX_BUILDING_NOTE};
     use crate::search_fallback::SearchOutcome;
     use std::path::Path;
 
     #[test]
     fn notes_name_each_query_and_its_reason() {
-        assert_eq!(batch_fallback_notes(&[]), None);
-        let notes = batch_fallback_notes(&[
-            ("a\"b".to_string(), SearchOutcome::Empty),
-            ("c".to_string(), SearchOutcome::Unsupported),
-            ("d".to_string(), SearchOutcome::TransientError),
-        ])
+        assert_eq!(batch_fallback_notes(&[], false), None);
+        let notes = batch_fallback_notes(
+            &[
+                ("a\"b".to_string(), SearchOutcome::Empty),
+                ("c".to_string(), SearchOutcome::Unsupported),
+                ("d".to_string(), SearchOutcome::TransientError),
+            ],
+            false,
+        )
         .unwrap_or_default();
         assert!(
             notes.contains("query \"a\\\"b\", tokensave found no match"),
@@ -3069,7 +3096,7 @@ mod batch_fallback_tests {
     fn empty_search_without_graph_root_names_the_searched_project() {
         // #1352: after the session moved into another indexed project, an empty
         // result from the server's start project read as "not defined".
-        let note = fallback_note(SearchOutcome::Empty, Some(Path::new("/work/start")));
+        let note = fallback_note(SearchOutcome::Empty, Some(Path::new("/work/start")), false);
         assert!(
             note.starts_with("fallback: tokensave found no match"),
             "{note}"
@@ -3084,8 +3111,26 @@ mod batch_fallback_tests {
     #[test]
     fn other_notes_do_not_name_a_project() {
         let start = Some(Path::new("/work/start"));
-        assert!(!fallback_note(SearchOutcome::Empty, None).contains("searched:"));
-        assert!(!fallback_note(SearchOutcome::Unsupported, start).contains("searched:"));
-        assert!(!fallback_note(SearchOutcome::TransientError, start).contains("searched:"));
+        assert!(!fallback_note(SearchOutcome::Empty, None, false).contains("searched:"));
+        assert!(!fallback_note(SearchOutcome::Unsupported, start, false).contains("searched:"));
+        assert!(!fallback_note(SearchOutcome::TransientError, start, false).contains("searched:"));
+    }
+
+    #[test]
+    fn notes_say_when_the_index_is_still_being_built() {
+        // tokensave-dev/tokensave-cli#1385: a miss during an index build read
+        // as authoritative, and the agent stopped using tokensave.
+        let note = fallback_note(SearchOutcome::Empty, None, true);
+        assert!(note.contains(INDEX_BUILDING_NOTE), "{note}");
+        assert!(note.contains("may be incomplete"), "{note}");
+        let notes = batch_fallback_notes(&[("a".to_string(), SearchOutcome::Empty)], true)
+            .unwrap_or_default();
+        assert!(notes.ends_with(INDEX_BUILDING_NOTE), "{notes}");
+        assert!(!fallback_note(SearchOutcome::Empty, None, false).contains("index: building"));
+        assert!(
+            !batch_fallback_notes(&[("a".to_string(), SearchOutcome::Empty)], false)
+                .unwrap_or_default()
+                .contains("index: building")
+        );
     }
 }
