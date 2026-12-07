@@ -2369,8 +2369,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 [[package]]
 name = "tokensave-core"
 version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af584b8ed418491d659e0d831a44a221b52c3c8c831871d6a52eb0f97b0654fb"
+source = "git+https://github.com/tokensave-dev/tokensave-core.git?rev=b638978#b6389785ad7fad0fda41cda4735f880bd437d28e"
 dependencies = [
  "bincode",
  "cc",
