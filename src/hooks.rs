@@ -4432,6 +4432,10 @@ mod kilo_guardrail_tests {
         };
         let event = kilo_event("grep", &json!({ "pattern": "my_function" }), &root);
         assert_eq!(evaluate_kilo_pre_tool_use_with_env(&event, &env), None);
+    }
+}
+
+#[cfg(test)]
 mod prompt_submit_deadline_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
