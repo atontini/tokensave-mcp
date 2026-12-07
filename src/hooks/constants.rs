@@ -1,3 +1,8 @@
+//! Named values for the hook handlers in `hooks.rs`: the phrase tables of the
+//! Agent/Task prompt classifier, and the per-agent hook envelopes.
+//!
+//! All phrase entries are lowercase: the classifier lowercases the prompt (ASCII)
+//! before matching.
 //! Named values for the hook handlers in `hooks.rs`: the phrase tables of
 //! the Agent/Task prompt classifier, and the prompt-submit deadline.
 //!
@@ -351,3 +356,19 @@ effect here: this command runs no grep, rg, git grep or find, and tokensave neve
 it. Leave the prefix off commands such as ls, git log or test runners. Use it only to rerun a \
 grep, rg or git grep search that tokensave redirected; for logs, docs or config, name the file \
 type instead (for example --include='*.md').";
+
+/// Kilo CLI guardrail envelope, as the plugin installed by the CLI relays it:
+/// `{ tool, args, cwd, session_id }`.
+pub(super) const KILO_TOOL_KEY: &str = "tool";
+pub(super) const KILO_ARGS_KEY: &str = "args";
+
+/// Kilo CLI native tools the guardrail classifies; every other tool passes.
+pub(super) const KILO_GREP_TOOL: &str = "grep";
+pub(super) const KILO_GLOB_TOOL: &str = "glob";
+pub(super) const KILO_BASH_TOOL: &str = "bash";
+
+/// Kilo's `grep` file filter, which Claude's `Grep` calls `glob`.
+pub(super) const KILO_GREP_INCLUDE_KEY: &str = "include";
+
+/// Kilo's `bash` working directory argument.
+pub(super) const KILO_BASH_WORKDIR_KEY: &str = "workdir";

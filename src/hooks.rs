@@ -3290,6 +3290,99 @@ pub fn evaluate_pi_pre_tool_use_with_env(raw: &str, env: &HookEnv) -> Option<Str
     evaluate_hook_decision_core(&tool_input.to_string(), &env)
 }
 
+/// Kilo CLI `tool.execute.before` guardrail handler, called by the installed
+/// plugin.
+///
+/// The plugin relays `{ tool, args, cwd, session_id }` on stdin and reads the
+/// decision from the exit status: 2 and a stderr reason block the call, 0 lets
+/// it through. Kilo plugins have no decision object of their own, so this is
+/// the same channel Pi, Kiro and Droid use.
+pub fn hook_kilo_pre_tool_use() -> i32 {
+    let event = read_stdin_to_string();
+    if let Some(reason) = evaluate_kilo_pre_tool_use(&event) {
+        eprintln!("{reason}");
+        2
+    } else {
+        0
+    }
+}
+
+/// Pure decision logic for Kilo CLI `tool.execute.before` events, using the
+/// real process environment.
+pub fn evaluate_kilo_pre_tool_use(raw: &str) -> Option<String> {
+    evaluate_kilo_pre_tool_use_with_env(raw, &HookEnv::from_runtime())
+}
+
+/// [`evaluate_kilo_pre_tool_use`] with an explicit environment snapshot.
+///
+/// Kilo's native tools take payloads close to Claude's, but not identical, so
+/// each one is normalized before it reaches the shared
+/// [`evaluate_hook_decision_core`]:
+///
+/// - `grep` always returns matching lines, so the adapter supplies Claude's
+///   `output_mode: content`, and renames Kilo's file filter `include` to
+///   Claude's `glob`.
+/// - `glob` is `pattern` plus an optional `path`, which the core already reads
+///   as a path search.
+/// - `bash` carries `command`. Its optional `workdir` is the directory the
+///   command runs in, so it replaces the session directory as the base for
+///   relative targets.
+///
+/// Every other tool passes, including the MCP tools Kilo also reports to the
+/// hook, and so does a payload that is not the plugin's envelope: the
+/// guardrail fails open.
+pub fn evaluate_kilo_pre_tool_use_with_env(raw: &str, env: &HookEnv) -> Option<String> {
+    let mut event = serde_json::from_str::<Value>(raw).ok()?;
+    let tool = event
+        .get(constants::KILO_TOOL_KEY)
+        .and_then(Value::as_str)?;
+    let mut tool_input = match event.get(constants::KILO_ARGS_KEY) {
+        Some(Value::Object(args)) => Value::Object(args.clone()),
+        _ => serde_json::json!({}),
+    };
+
+    match tool {
+        constants::KILO_GREP_TOOL => {
+            if let Some(args) = tool_input.as_object_mut() {
+                if let Some(include) = args.remove(constants::KILO_GREP_INCLUDE_KEY) {
+                    args.insert("glob".to_string(), include);
+                }
+                args.insert(
+                    "output_mode".to_string(),
+                    Value::String("content".to_string()),
+                );
+            }
+        }
+        constants::KILO_GLOB_TOOL => {}
+        constants::KILO_BASH_TOOL => {
+            if let Some(workdir) = kilo_bash_workdir(&event, &tool_input) {
+                event["cwd"] = Value::String(workdir.to_string_lossy().into_owned());
+            }
+        }
+        _ => return None,
+    }
+
+    let env = env.for_event(&event);
+    evaluate_hook_decision_core(&tool_input.to_string(), &env)
+}
+
+/// The directory a Kilo `bash` call runs in: its `workdir` argument, resolved
+/// against the session directory when relative. `None` when the call names no
+/// `workdir`, or a relative one without a session directory to resolve it
+/// against.
+fn kilo_bash_workdir(event: &Value, tool_input: &Value) -> Option<PathBuf> {
+    let workdir = tool_input
+        .get(constants::KILO_BASH_WORKDIR_KEY)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())?;
+    let workdir = Path::new(workdir);
+    if workdir.is_absolute() {
+        return Some(workdir.to_path_buf());
+    }
+    event_cwd(event).map(|cwd| cwd.join(workdir))
+}
+
 fn kiro_event_has_research_text(value: &Value) -> bool {
     let mut text = Vec::new();
     collect_kiro_task_strings(value, &mut text);
@@ -4172,6 +4265,173 @@ mod antigravity_guardrail_tests {
             SystemTime::now(),
         );
         assert_eq!(decision(&grep_after_recovery, &env)["decision"], "allow");
+    }
+}
+
+#[cfg(test)]
+mod kilo_guardrail_tests {
+    //! The Kilo CLI adapter for the search guardrail. Kilo's plugin relays
+    //! `{ tool, args, cwd, session_id }`; these tests pin the translation of
+    //! each native tool into the shape the shared core reads.
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::{evaluate_kilo_pre_tool_use_with_env, HookEnv};
+    use serde_json::json;
+    use std::path::{Path, PathBuf};
+
+    /// A project whose index file exists but cannot be queried, so a
+    /// symbol-shaped search is denied the way the core fails closed.
+    fn project() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let state = crate::config::get_tokensave_dir(&root);
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("tokensave.db"), b"").unwrap();
+        let config = crate::config::TokenSaveConfig {
+            root_dir: root.to_string_lossy().to_string(),
+            ..crate::config::TokenSaveConfig::default()
+        };
+        crate::config::save_config(&root, &config).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src").join("mod.rs"), "fn my_function() {}\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        (tmp, root)
+    }
+
+    fn env_rooted_at(root: &Path) -> HookEnv {
+        HookEnv {
+            in_tokensave_project: true,
+            disable_grep_hook: false,
+            project_root: Some(root.to_path_buf()),
+            cwd: Some(root.to_path_buf()),
+            session_id: None,
+        }
+    }
+
+    fn kilo_event(tool: &str, args: &serde_json::Value, cwd: &Path) -> String {
+        json!({ "tool": tool, "args": args, "cwd": cwd.to_string_lossy() }).to_string()
+    }
+
+    #[test]
+    fn a_symbol_grep_with_an_include_filter_is_redirected() {
+        let (_tmp, root) = project();
+        let event = kilo_event(
+            "grep",
+            &json!({ "pattern": "my_function", "path": "src", "include": "*.rs" }),
+            &root,
+        );
+        let decision = evaluate_kilo_pre_tool_use_with_env(&event, &env_rooted_at(&root));
+        assert!(
+            decision.is_some_and(|reason| reason.contains("tokensave_search")),
+            "a bare symbol grep must be redirected"
+        );
+    }
+
+    #[test]
+    fn a_grep_limited_to_documentation_passes() {
+        let (_tmp, root) = project();
+        let event = kilo_event(
+            "grep",
+            &json!({ "pattern": "my_function", "include": "*.md" }),
+            &root,
+        );
+        assert_eq!(
+            evaluate_kilo_pre_tool_use_with_env(&event, &env_rooted_at(&root)),
+            None,
+            "the include filter must reach the core as Claude's glob"
+        );
+    }
+
+    #[test]
+    fn a_regex_grep_passes() {
+        let (_tmp, root) = project();
+        let event = kilo_event("grep", &json!({ "pattern": r"fn .*_function\(" }), &root);
+        assert_eq!(
+            evaluate_kilo_pre_tool_use_with_env(&event, &env_rooted_at(&root)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_code_glob_is_redirected_to_tokensave_files() {
+        let (_tmp, root) = project();
+        let event = kilo_event("glob", &json!({ "pattern": "*.rs", "path": "src" }), &root);
+        let decision = evaluate_kilo_pre_tool_use_with_env(&event, &env_rooted_at(&root));
+        assert!(
+            decision.is_some_and(|reason| reason.contains("tokensave_files")),
+            "a code-glob search must be redirected"
+        );
+    }
+
+    #[test]
+    fn a_symbol_grep_through_bash_is_redirected() {
+        let (_tmp, root) = project();
+        let event = kilo_event(
+            "bash",
+            &json!({ "command": "grep -rn my_function src", "description": "find it" }),
+            &root,
+        );
+        assert!(evaluate_kilo_pre_tool_use_with_env(&event, &env_rooted_at(&root)).is_some());
+    }
+
+    #[test]
+    fn a_bash_workdir_outside_the_project_moves_the_base() {
+        let (_tmp, root) = project();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let workdir = elsewhere.path().canonicalize().unwrap();
+        let event = kilo_event(
+            "bash",
+            &json!({ "command": "grep -rn my_function .", "workdir": workdir.to_string_lossy() }),
+            &root,
+        );
+        assert_eq!(
+            evaluate_kilo_pre_tool_use_with_env(&event, &env_rooted_at(&root)),
+            None,
+            "a search run outside any index has nothing to redirect to"
+        );
+    }
+
+    #[test]
+    fn mcp_and_other_tools_pass() {
+        let (_tmp, root) = project();
+        let env = env_rooted_at(&root);
+        for tool in ["tokensave_tokensave_search", "read", "edit", "list"] {
+            let event = kilo_event(tool, &json!({ "pattern": "my_function" }), &root);
+            assert_eq!(
+                evaluate_kilo_pre_tool_use_with_env(&event, &env),
+                None,
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_envelope_fails_open() {
+        let (_tmp, root) = project();
+        let env = env_rooted_at(&root);
+        for raw in [
+            "",
+            "not json",
+            "{}",
+            r#"{"tool":"grep"}"#,
+            r#"{"tool":"grep","args":"x"}"#,
+        ] {
+            assert_eq!(
+                evaluate_kilo_pre_tool_use_with_env(raw, &env),
+                None,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_opt_out_disables_the_guardrail() {
+        let (_tmp, root) = project();
+        let env = HookEnv {
+            disable_grep_hook: true,
+            ..env_rooted_at(&root)
+        };
+        let event = kilo_event("grep", &json!({ "pattern": "my_function" }), &root);
+        assert_eq!(evaluate_kilo_pre_tool_use_with_env(&event, &env), None);
     }
 }
 
