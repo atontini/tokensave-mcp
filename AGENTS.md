@@ -71,9 +71,11 @@ Rules:
 The user guide for the behavior of this crate (MCP tools, their arguments and
 input schemas, hook decisions, the savings ledger) is `docs/guide/` in
 tokensave-cli, published as the [CLI wiki](https://github.com/tokensave-dev/tokensave-cli/wiki). This repository keeps only
-API and developer documentation: `README.md` and rustdoc.
+API and developer documentation: `README.md`, rustdoc and the developer wiki
+(see [Developer wiki](#developer-wiki)).
 
-- Do not add user guide pages or a wiki here.
+- Do not add user guide pages here, in the README or in the developer wiki.
+  Link to the CLI guide instead.
 - When a change here adds, removes or changes user-visible behavior, open a
   pull request in tokensave-cli that updates the affected `docs/guide/`
   pages, usually the one that updates the exact `tokensave-mcp` version. Link
