@@ -489,8 +489,10 @@ pub struct McpServer {
     last_flushed_tokens: AtomicU64,
     /// UNIX timestamp of last worldwide flush (0 = never).
     last_flush_at: AtomicI64,
-    /// User-level database tracking all projects (best-effort).
-    global_db: Option<GlobalDb>,
+    /// User-level database tracking all projects (best-effort). Shared with
+    /// the per-call accounting tasks, so a call does not open a second
+    /// connection to it (#1372).
+    global_db: Option<Arc<GlobalDb>>,
     /// Explicit global database path used by isolated test servers.
     #[cfg(feature = "test-transport")]
     global_db_path_override: Option<PathBuf>,
@@ -919,7 +921,7 @@ impl McpServer {
             tokens_saved: AtomicU64::new(persisted),
             last_flushed_tokens: AtomicU64::new(persisted),
             last_flush_at: AtomicI64::new(0),
-            global_db,
+            global_db: global_db.map(Arc::new),
             #[cfg(feature = "test-transport")]
             global_db_path_override,
             sibling_projects,
@@ -4314,16 +4316,25 @@ impl McpServer {
                     };
                     #[cfg(feature = "test-transport")]
                     let global_db_path_override = self.global_db_path_override.clone();
+                    // Reuse the server's connection; open one only when the
+                    // startup open failed (#1372).
+                    let shared_global_db = self.global_db.clone();
                     tokio::spawn(async move {
                         #[cfg(feature = "test-transport")]
                         let _guard = AccountingTaskGuard(accounting_tasks_pending);
-                        #[cfg(feature = "test-transport")]
-                        let global_db = match global_db_path_override.as_ref() {
-                            Some(path) => crate::global_db::GlobalDb::open_at(path).await,
-                            None => crate::global_db::GlobalDb::open().await,
+                        let global_db = match shared_global_db {
+                            Some(gdb) => Some(gdb),
+                            None => {
+                                #[cfg(feature = "test-transport")]
+                                let opened = match global_db_path_override.as_ref() {
+                                    Some(path) => crate::global_db::GlobalDb::open_at(path).await,
+                                    None => crate::global_db::GlobalDb::open().await,
+                                };
+                                #[cfg(not(feature = "test-transport"))]
+                                let opened = crate::global_db::GlobalDb::open().await;
+                                opened.map(Arc::new)
+                            }
                         };
-                        #[cfg(not(feature = "test-transport"))]
-                        let global_db = crate::global_db::GlobalDb::open().await;
                         if let Some(gdb) = global_db {
                             gdb.record_savings(
                                 &project_path_str,
