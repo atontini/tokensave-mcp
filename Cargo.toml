@@ -40,6 +40,7 @@ glob = "0.3"
 rayon = "1"
 gix = { version = "0.91", default-features = false, features = ["revision", "blob-diff", "sha1"] }
 tempfile = "3"
+dunce = "1"
 # Opt-in filesystem watcher for `serve` (#937).
 notify = "8"
 

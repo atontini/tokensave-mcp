@@ -1281,7 +1281,7 @@ fn bash_search_advice(command: &str, env: &HookEnv) -> Option<String> {
     if !probe_indexed_symbol(env, symbol)? || native_fallback_allowed(env, symbol) {
         return None;
     }
-    let mut args = serde_json::json!({ "query": symbol, "graph_root": root });
+    let mut args = serde_json::json!({ "query": symbol, "graph_root": display_root(&root)? });
     if !scope.is_empty() {
         args["path_include"] = serde_json::json!([scope]);
     }
@@ -1906,7 +1906,15 @@ fn evaluate_glob_tool_input(parsed: &Value, env: &HookEnv) -> Option<String> {
 /// project a call without `graph_root` would search the wrong graph.
 fn redirect_graph_root(env: &HookEnv) -> Option<String> {
     let root = env.project_root.as_deref()?.canonicalize().ok()?;
-    root.to_str().map(str::to_owned)
+    display_root(&root)
+}
+
+/// A canonical project root as an agent should pass it back as `graph_root`.
+/// On Windows `canonicalize` returns a verbatim `\\?\C:\...` path; this
+/// drops the prefix when the plain form means the same path, so redirects
+/// name the directory the agent knows. Other platforms are unchanged.
+fn display_root(root: &Path) -> Option<String> {
+    dunce::simplified(root).to_str().map(str::to_owned)
 }
 
 /// Redirect text for path-shaped discovery, which `tokensave_files` answers.
@@ -3863,7 +3871,25 @@ mod redirect_graph_root_tests {
             project_root: Some(root),
             ..HookEnv::default()
         };
-        (env, canonical.to_str().expect("utf-8 path").to_owned())
+        let shown = dunce::simplified(&canonical);
+        (env, shown.to_str().expect("utf-8 path").to_owned())
+    }
+
+    #[test]
+    fn redirects_name_a_plain_path_not_a_verbatim_one() {
+        // On Windows `canonicalize` returns `\\?\C:\...`, which agents pass back
+        // as an unfamiliar root. The redirect names the plain path instead.
+        let (env, root) = project_env();
+        assert!(!root.starts_with(r"\\?\"), "{root}");
+        let args = suggested_search(&redirect_message("Grep", "handle_request", &FOUND, &env));
+        assert_eq!(args["graph_root"], root.as_str());
+        assert_eq!(
+            std::path::Path::new(&root).canonicalize().ok(),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .canonicalize()
+                .ok(),
+            "the plain path names the same directory"
+        );
     }
 
     /// The JSON arguments of the `tokensave_search` call a redirect suggests.
