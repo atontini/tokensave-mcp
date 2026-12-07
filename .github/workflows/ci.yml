@@ -12,15 +12,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # A release PR changes only the crate's own version in Cargo.toml and
-  # Cargo.lock. Its code was already tested when the changes it ships were
-  # merged, so the test and lint jobs are skipped for it. Any other change,
-  # including a dependency bump, runs every job.
+  # A change that touches no code (documentation, or a release PR that bumps
+  # only the crate version) skips the test and lint jobs: the code it ships
+  # was already tested when it merged. See the script for the exact rules.
+  # Any other change, including a dependency bump, runs every job.
   changes:
-    name: Detect version-only change
+    name: Detect non-code change
     runs-on: ubuntu-latest
     outputs:
-      version_only: ${{ steps.check.outputs.version_only }}
+      skip_checks: ${{ steps.check.outputs.skip_checks }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -28,12 +28,12 @@ jobs:
       - id: check
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-        run: bash .github/scripts/version-only.sh "$BASE" HEAD >> "$GITHUB_OUTPUT"
+        run: bash .github/scripts/non-code-only.sh "$BASE" HEAD >> "$GITHUB_OUTPUT"
 
   test:
     name: Test (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.version_only != 'true'
+    if: needs.changes.outputs.skip_checks != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -48,7 +48,7 @@ jobs:
   lint:
     name: Format and lint
     needs: changes
-    if: needs.changes.outputs.version_only != 'true'
+    if: needs.changes.outputs.skip_checks != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -59,7 +59,8 @@ jobs:
   # Single required check for branch protection. A matrix job reports under
   # its expanded names (`Test (ubuntu-latest)`, ...), so require this job
   # instead of each platform. A failed or cancelled job fails the check. A
-  # skipped job fails it too, except test and lint on a version-only change.
+  # skipped job fails it too, except test and lint on a change that
+  # touches no code.
   ci-ok:
     name: CI OK
     if: always()
@@ -72,7 +73,7 @@ jobs:
           contains(needs.*.result, 'failure') ||
           contains(needs.*.result, 'cancelled') ||
           (contains(needs.*.result, 'skipped') &&
-           needs.changes.outputs.version_only != 'true')
+           needs.changes.outputs.skip_checks != 'true')
         run: |
           echo 'needs: ${{ toJSON(needs) }}'
           exit 1
