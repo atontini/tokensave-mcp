@@ -988,7 +988,7 @@ fn def_context() -> ToolDefinition {
                 "task": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Task or question in plain English"
+                    "description": "Task or question in plain English (required)"
                 },
                 "query": {
                     "type": "string",
@@ -1044,8 +1044,10 @@ fn def_context() -> ToolDefinition {
                     "items": { "type": "string" },
                     "description": PATH_EXCLUDE_DESCRIPTION
                 }
-            },
-            "anyOf": [{"required": ["task"]}, {"required": ["query"]}]
+            }
+            // "task or query" is enforced by the handler, not the schema:
+            // strict function-calling providers reject a top-level `anyOf`
+            // and fail the whole request (tokensave-dev/tokensave-cli#1381).
         }),
     )
 }
@@ -3412,20 +3414,10 @@ fn def_read() -> ToolDefinition {
                     "enum": ["text", "json"],
                     "description": "'text' (default, raw source) or 'json' (structured)."
                 }
-            },
-            "allOf": [{
-                "if": {
-                    "properties": {"mode": {"const": "lines"}},
-                    "required": ["mode"]
-                },
-                "then": {
-                    "anyOf": [
-                        {"required": ["lines"]},
-                        {"required": [START]},
-                        {"required": [START_LINE]}
-                    ]
-                }
-            }]
+            }
+            // The range needed by mode='lines' is stated in the descriptions
+            // and enforced by the handler: strict function-calling providers
+            // reject a top-level `allOf` (tokensave-dev/tokensave-cli#1381).
         }),
     )
 }
@@ -4235,18 +4227,31 @@ mod tests {
             assert!(properties[alias]["anyOf"].is_array());
             assert_eq!(properties[alias]["anyOf"], properties[canonical]["anyOf"]);
         }
-        assert_eq!(
-            schema["allOf"][0]["if"]["properties"]["mode"]["const"],
-            "lines"
-        );
-        assert_eq!(
-            schema["allOf"][0]["then"]["anyOf"],
-            json!([
-                {"required": ["lines"]},
-                {"required": [START]},
-                {"required": [START_LINE]}
-            ])
-        );
+        // The range requirement lives in the descriptions and the handler,
+        // never in a top-level conditional (tokensave-dev/tokensave-cli#1381).
+        assert!(schema.get("allOf").is_none());
+    }
+
+    /// Keywords that strict function-calling providers (OpenAI-style) reject
+    /// at the top level of a tool's input schema. One such schema fails the
+    /// whole request, native tools included (tokensave-dev/tokensave-cli#1381).
+    const TOP_LEVEL_REJECTED_KEYWORDS: &[&str] = &[
+        "oneOf", "anyOf", "allOf", "not", "enum", "const", "if", "then", "else",
+    ];
+
+    #[test]
+    fn tool_input_schemas_are_plain_objects_at_the_top_level() {
+        for definition in get_tool_definitions() {
+            let schema = &definition.input_schema;
+            assert_eq!(schema["type"], "object", "{}", definition.name);
+            for keyword in TOP_LEVEL_REJECTED_KEYWORDS {
+                assert!(
+                    schema.get(*keyword).is_none(),
+                    "{} has a top-level `{keyword}`",
+                    definition.name
+                );
+            }
+        }
     }
 
     #[test]
