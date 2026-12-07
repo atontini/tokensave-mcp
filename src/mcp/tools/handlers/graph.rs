@@ -1837,9 +1837,10 @@ const MAX_AGGREGATED_MEMBERS: usize = 200;
 
 /// Explains a type's callee list, which comes from its members (#1234).
 const MEMBER_CALLEES_NOTE: &str = "Call edges are recorded on methods, not on types. These are \
-    the outgoing calls of the type's members (all partial declarations included) up to \
-    max_depth, each callee listed once; `via` names the members whose calls reach it. Calls \
-    between members of the same type are left out.";
+    the outgoing calls of the type's members up to max_depth, including every partial \
+    declaration and, for a Rust type, its impl blocks. Each callee is listed once: `via` names \
+    the members that call it directly, `reached_via` the members that reach it only through \
+    other calls. Calls between members of the same type are left out.";
 
 /// Callees listed for a target, and, when the target is a type, the members
 /// they were combined from.
@@ -1905,7 +1906,7 @@ async fn callee_items(
     for node_id in node_ids {
         let node = cg.get_node(node_id).await?;
         if let Some(node) = node.filter(|node| calls_live_on_members(&node.kind)) {
-            for id in partial_declarations(cg, &node).await? {
+            for id in type_declarations(cg, &node).await? {
                 if !types.contains(&id) {
                     types.push(id);
                 }
@@ -1939,6 +1940,41 @@ async fn callee_items(
     })
 }
 
+/// Member names that call a callee directly.
+const VIA_KEY: &str = "via";
+
+/// Member names that reach a callee only deeper in their call tree.
+const REACHED_VIA_KEY: &str = "reached_via";
+
+fn item_node_id(item: &Value) -> String {
+    item["node_id"].as_str().unwrap_or_default().to_string()
+}
+
+/// Adds `name` to the `key` list of `item` once. A member already listed under
+/// `via` is not repeated under `reached_via`.
+fn add_member_name(item: &mut Value, key: &str, name: &str) {
+    let listed = |item: &Value, key: &str| {
+        item[key]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(name)))
+    };
+    if listed(item, key) || (key == REACHED_VIA_KEY && listed(item, VIA_KEY)) {
+        return;
+    }
+    if key == VIA_KEY {
+        // `get_mut`, not indexing: indexing would insert a null field.
+        if let Some(names) = item.get_mut(REACHED_VIA_KEY).and_then(Value::as_array_mut) {
+            names.retain(|n| n.as_str() != Some(name));
+        }
+    }
+    if !item[key].is_array() {
+        item[key] = json!([]);
+    }
+    if let Some(names) = item[key].as_array_mut() {
+        names.push(json!(name));
+    }
+}
+
 /// Keyword that marks one declaration of a type split across several (C#
 /// `partial class`, for example).
 const PARTIAL_KEYWORD: &str = "partial";
@@ -1948,9 +1984,10 @@ const PARTIAL_KEYWORD: &str = "partial";
 /// signature does not declare it partial.
 fn partial_type_key(node: &Node) -> Option<&str> {
     let signature = node.signature.as_deref()?;
+    // Case-insensitive: Visual Basic spells it `Partial`.
     if !signature
         .split_whitespace()
-        .any(|word| word == PARTIAL_KEYWORD)
+        .any(|word| word.eq_ignore_ascii_case(PARTIAL_KEYWORD))
     {
         return None;
     }
@@ -1962,26 +1999,58 @@ fn partial_type_key(node: &Node) -> Option<&str> {
     )
 }
 
-/// The ids of every declaration of `node`'s type: `node` itself, plus, for a
-/// partial type, the other partial declarations with the same name, kind and
-/// qualified name, so their members count as one type's (#1234).
-async fn partial_declarations(cg: &TokenSave, node: &Node) -> Result<Vec<String>> {
+/// Whether a type of this kind can have its methods in separate `impl`
+/// blocks (Rust), which the graph stores as nodes of their own.
+fn has_impl_blocks(kind: &NodeKind) -> bool {
+    matches!(kind, NodeKind::Struct | NodeKind::Enum | NodeKind::Union)
+}
+
+/// The ids of every declaration that holds members of `node`'s type (#1234):
+///
+/// - `node` itself;
+/// - for a partial type, the other partial declarations with the same name,
+///   kind and qualified name;
+/// - for a struct, enum or union, the `impl` blocks named after it. An `impl`
+///   in another file counts only when no other struct, enum or union has that
+///   name, since the graph does not record which type an `impl` targets.
+async fn type_declarations(cg: &TokenSave, node: &Node) -> Result<Vec<String>> {
     let mut ids = vec![node.id.clone()];
-    let Some(key) = partial_type_key(node) else {
+    let partial_key = partial_type_key(node);
+    let with_impls = has_impl_blocks(&node.kind);
+    if partial_key.is_none() && !with_impls {
         return Ok(ids);
-    };
-    for other in cg.get_nodes_by_name(&node.name).await? {
-        if other.id != node.id && other.kind == node.kind && partial_type_key(&other) == Some(key) {
-            ids.push(other.id);
+    }
+    let namesakes = cg.get_nodes_by_name(&node.name).await?;
+    if let Some(key) = partial_key {
+        for other in &namesakes {
+            if other.id != node.id
+                && other.kind == node.kind
+                && partial_type_key(other) == Some(key)
+            {
+                ids.push(other.id.clone());
+            }
+        }
+    }
+    if with_impls {
+        let unique_type = namesakes
+            .iter()
+            .filter(|other| has_impl_blocks(&other.kind))
+            .count()
+            == 1;
+        for other in &namesakes {
+            if other.kind == NodeKind::Impl && (unique_type || other.file_path == node.file_path) {
+                ids.push(other.id.clone());
+            }
         }
     }
     Ok(ids)
 }
 
 /// Callees of the members of the types in `type_ids` (#1234), each listed
-/// once with the names of the members that call it under `via`. A callee
-/// that is one of those types or their members is internal and left out.
-/// Nested types are not counted as members: their calls belong to them.
+/// once. `via` names the members that call it directly and `reached_via` the
+/// members that reach it only deeper in their call tree. A callee that is one
+/// of those types or their members is internal and left out. Nested types
+/// are not counted as members: their calls belong to them.
 async fn member_callee_items(
     cg: &TokenSave,
     type_ids: &[String],
@@ -2006,22 +2075,32 @@ async fn member_callee_items(
     let mut items: Vec<Value> = Vec::new();
     let mut position: HashMap<String, usize> = HashMap::new();
     for member in &members {
-        for mut item in callee_items_for(cg, &member.id, max_depth, resolve_dispatch).await? {
-            let id = item["node_id"].as_str().unwrap_or_default().to_string();
+        let direct_items = callee_items_for(cg, &member.id, 1, resolve_dispatch).await?;
+        let direct: HashSet<String> = direct_items.iter().map(item_node_id).collect();
+        let reached = if max_depth > 1 {
+            callee_items_for(cg, &member.id, max_depth, resolve_dispatch).await?
+        } else {
+            direct_items
+        };
+        for mut item in reached {
+            let id = item_node_id(&item);
             if internal.contains(&id) {
                 continue;
             }
-            if let Some(&index) = position.get(&id) {
-                if let Some(via) = items[index]["via"].as_array_mut() {
-                    if !via.iter().any(|name| name.as_str() == Some(&member.name)) {
-                        via.push(json!(member.name));
-                    }
-                }
+            let key = if direct.contains(&id) {
+                VIA_KEY
             } else {
-                item["via"] = json!([member.name]);
+                REACHED_VIA_KEY
+            };
+            let index = if let Some(&index) = position.get(&id) {
+                index
+            } else {
+                item[VIA_KEY] = json!([]);
                 position.insert(id, items.len());
                 items.push(item);
-            }
+                items.len() - 1
+            };
+            add_member_name(&mut items[index], key, &member.name);
         }
     }
     Ok((
@@ -3488,6 +3567,139 @@ mod type_callees_tests {
                 "One is a member of the same type: {body:#}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_partial_keyword_is_matched_in_any_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("A1.cs"),
+            "static partial class Svc { static void One() {} }\n",
+        )
+        .unwrap();
+        let cg = TokenSave::init(tmp.path()).await.unwrap();
+        cg.index_all().await.unwrap();
+        let mut node = cg
+            .get_nodes_by_name("Svc")
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("Svc indexed");
+
+        assert_eq!(partial_type_key(&node), Some("Svc"));
+        node.signature = Some("Partial Public Class Svc".to_string());
+        assert_eq!(
+            partial_type_key(&node),
+            Some("Svc"),
+            "Visual Basic spelling"
+        );
+        node.signature = Some("public class Svc".to_string());
+        assert_eq!(partial_type_key(&node), None);
+    }
+
+    #[tokio::test]
+    async fn direct_and_transitive_callers_are_told_apart() {
+        let (_tmp, cg) = indexed().await;
+
+        let body = callees(&cg, json!({ "symbol": "Service" })).await;
+
+        let save = body["matches"][0]["callees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == "save")
+            .cloned()
+            .expect("save listed");
+        assert_eq!(save["via"], json!(["prepare"]), "{save:#}");
+        assert_eq!(
+            save["reached_via"],
+            json!(["load"]),
+            "load reaches save only through prepare: {save:#}"
+        );
+
+        let shallow = callees(&cg, json!({ "symbol": "Service", "max_depth": 1 })).await;
+        let save = shallow["matches"][0]["callees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == "save")
+            .cloned()
+            .expect("save listed");
+        assert!(save.get("reached_via").is_none(), "{save:#}");
+    }
+
+    async fn rust_project(files: &[(&str, &str)]) -> (tempfile::TempDir, TokenSave) {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            let path = tmp.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let cg = TokenSave::init(tmp.path()).await.unwrap();
+        cg.index_all().await.unwrap();
+        (tmp, cg)
+    }
+
+    async fn struct_id(cg: &TokenSave, name: &str, file: &str) -> String {
+        cg.get_nodes_by_name(name)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|node| node.kind == NodeKind::Struct && node.file_path == file)
+            .expect("struct indexed")
+            .id
+    }
+
+    #[tokio::test]
+    async fn a_rust_struct_includes_its_impl_blocks() {
+        let (_tmp, cg) = rust_project(&[
+            (
+                "src/store.rs",
+                "pub struct Store;\n\
+                 impl Store {\n    pub fn put(&self) { crate::util::helper(); }\n}\n",
+            ),
+            (
+                "src/show.rs",
+                "use crate::store::Store;\n\
+                 impl std::fmt::Display for Store {\n    \
+                 fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {\n        \
+                 crate::util::render();\n        Ok(())\n    }\n}\n",
+            ),
+            ("src/util.rs", "pub fn helper() {}\npub fn render() {}\n"),
+        ])
+        .await;
+        let id = struct_id(&cg, "Store", "src/store.rs").await;
+
+        let body = callees(&cg, json!({ "node_id": id })).await;
+
+        assert_eq!(body["aggregated_from_members"], 2, "{body:#}");
+        assert_eq!(names(&body["callees"]), ["helper", "render"], "{body:#}");
+    }
+
+    #[tokio::test]
+    async fn an_impl_elsewhere_for_a_shared_name_is_not_claimed() {
+        let (_tmp, cg) = rust_project(&[
+            (
+                "src/a.rs",
+                "pub struct Item;\nimpl Item {\n    pub fn a(&self) { crate::util::helper(); }\n}\n",
+            ),
+            (
+                "src/b.rs",
+                "pub struct Item;\nimpl Item {\n    pub fn b(&self) { crate::util::render(); }\n}\n",
+            ),
+            (
+                "src/util.rs",
+                "pub fn helper() {}\npub fn render() {}\n",
+            ),
+        ])
+        .await;
+        let id = struct_id(&cg, "Item", "src/a.rs").await;
+
+        let body = callees(&cg, json!({ "node_id": id })).await;
+
+        assert_eq!(body["aggregated_from_members"], 1, "{body:#}");
+        assert_eq!(names(&body["callees"]), ["helper"], "{body:#}");
     }
 
     #[tokio::test]

@@ -1187,8 +1187,10 @@ fn def_callees() -> ToolDefinition {
          returned, tagged with `dispatch_via_trait: true` and a `dispatch_from` \
          pointing at the trait method. Pass `resolve_dispatch: false` to \
          disable this behaviour and get only direct call edges. For a type \
-         (class, struct, interface, trait) the callees are its members' \
-         outgoing calls, each naming the calling members under `via`. \
+         (class, struct, interface, trait; partial declarations and Rust \
+         impl blocks included) the callees are its members' outgoing calls, \
+         naming the members that call each one under `via` (directly) or \
+         `reached_via` (deeper in their call tree). \
          Pass `node_id`, \
          or `symbol` to name the target directly: each match is answered in its \
          own group (`symbol`, `match_count`, `matches[]` with the callees under \
