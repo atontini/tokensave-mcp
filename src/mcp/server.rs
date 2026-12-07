@@ -4058,6 +4058,14 @@ impl McpServer {
                     }
                 }
 
+                // Warn while another process holds the sync lock: the graph
+                // may still be missing symbols (tokensave-dev/tokensave-cli#1385).
+                if super::index_build::applies_to(tool_name)
+                    && crate::tokensave::sync_in_progress(cg.project_root())
+                {
+                    super::index_build::annotate(&mut result.value);
+                }
+
                 // Check overall index age (warn if older than 1 hour).
                 // Uses `last_sync_timestamp` (sync execution time) not the
                 // max file `indexed_at` — a no-change sync still updates the
@@ -4897,5 +4905,69 @@ mod redundancy_checkout_refusal_tests {
             selected_redundancy_checkout_refusal("/repo", Some("main"), Some("main"), false),
             None
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "test setup failures should abort the test"
+)]
+mod index_build_tests {
+    use super::*;
+
+    async fn call_files(server: &Arc<McpServer>) -> Value {
+        let request: JsonRpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "tokensave_files", "arguments": {}}
+        }))
+        .expect("valid request");
+        let response = Box::pin(server.handle_request(&request))
+            .await
+            .expect("a response");
+        serde_json::to_value(response).expect("serializable response")["result"].clone()
+    }
+
+    /// tokensave-dev/tokensave-cli#1385: a result served while another
+    /// process holds the sync lock says the index may be incomplete.
+    #[tokio::test]
+    async fn results_are_marked_while_the_index_is_being_built() {
+        let dir = tempfile::tempdir().expect("temp project");
+        std::fs::create_dir_all(dir.path().join("src")).expect("create src");
+        std::fs::write(dir.path().join("src").join("lib.rs"), "pub fn f() {}\n")
+            .expect("write source");
+        let cg = TokenSave::init(dir.path()).await.expect("init project");
+        cg.index_all().await.expect("index project");
+        let server = McpServer::new(cg, None).await;
+
+        let building = {
+            let _lock =
+                crate::tokensave::try_acquire_sync_lock(dir.path()).expect("take the sync lock");
+            call_files(&server).await
+        };
+        assert_eq!(
+            building["content"][0]["text"],
+            super::super::index_build::WARNING,
+            "{building}"
+        );
+        assert_eq!(
+            building["_meta"][super::super::index_build::RESULT_META_KEY],
+            true
+        );
+
+        let idle = call_files(&server).await;
+        assert!(
+            idle["_meta"]
+                .get(super::super::index_build::RESULT_META_KEY)
+                .is_none(),
+            "{idle}"
+        );
+        assert_ne!(
+            idle["content"][0]["text"],
+            super::super::index_build::WARNING
+        );
+        server.shutdown().await;
     }
 }
