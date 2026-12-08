@@ -23,7 +23,7 @@ name = "tokensave_mcp"
 [dependencies]
 # Language features are selected by the final binary (the CLI or a plugin),
 # which forwards them to tokensave-core.
-tokensave-core = { version = "=0.1.6", default-features = false }
+tokensave-core = { version = "=0.1.7", default-features = false }
 # Only the local-file engine (`core`); see the CLI manifest for #960.
 libsql = { version = "0.10.0", default-features = false, features = ["core"] }
 tree-sitter = "0.26"

@@ -2006,14 +2006,44 @@ fn has_impl_blocks(kind: &NodeKind) -> bool {
 }
 
 /// The ids of every declaration that holds members of `node`'s type (#1234):
+/// `node` itself, the other parts of a C# `partial` type, and the `impl`
+/// blocks of a Rust struct, enum or union.
 ///
-/// - `node` itself;
-/// - for a partial type, the other partial declarations with the same name,
-///   kind and qualified name;
-/// - for a struct, enum or union, the `impl` blocks named after it. An `impl`
-///   in another file counts only when no other struct, enum or union has that
-///   name, since the graph does not record which type an `impl` targets.
+/// The engine links these with `reopens` edges, each pointing at the type's
+/// first declaration, so the declarations are that target plus every source
+/// that reopens it. Indexes built before Rust `impl` blocks had these edges
+/// fall back to [`namesake_declarations`].
 async fn type_declarations(cg: &TokenSave, node: &Node) -> Result<Vec<String>> {
+    let canonical = cg
+        .db()
+        .get_outgoing_edges(&node.id, &[EdgeKind::Reopens])
+        .await?
+        .into_iter()
+        .map(|edge| edge.target)
+        .next()
+        .unwrap_or_else(|| node.id.clone());
+    let reopenings = cg
+        .db()
+        .get_incoming_edges(&canonical, &[EdgeKind::Reopens])
+        .await?;
+    if canonical == node.id && reopenings.is_empty() {
+        return namesake_declarations(cg, node).await;
+    }
+    let mut ids = vec![node.id.clone()];
+    for id in std::iter::once(canonical).chain(reopenings.into_iter().map(|edge| edge.source)) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Declarations of `node`'s type matched by name, for an index without
+/// `reopens` edges for it: `partial` declarations with the same name, kind
+/// and qualified name, and `impl` blocks named after a struct, enum or
+/// union. An `impl` in another file counts only when no other struct, enum
+/// or union has that name.
+async fn namesake_declarations(cg: &TokenSave, node: &Node) -> Result<Vec<String>> {
     let mut ids = vec![node.id.clone()];
     let partial_key = partial_type_key(node);
     let with_impls = has_impl_blocks(&node.kind);
@@ -3700,6 +3730,71 @@ mod type_callees_tests {
 
         assert_eq!(body["aggregated_from_members"], 1, "{body:#}");
         assert_eq!(names(&body["callees"]), ["helper"], "{body:#}");
+    }
+
+    #[tokio::test]
+    async fn an_impl_in_a_third_file_goes_to_the_imported_struct() {
+        let (_tmp, cg) = rust_project(&[
+            (
+                "src/lib.rs",
+                "pub mod a;\npub mod b;\npub mod c;\npub mod util;\n",
+            ),
+            ("src/a.rs", "pub struct Item;\n"),
+            ("src/b.rs", "pub struct Item;\n"),
+            (
+                "src/c.rs",
+                "use crate::b::Item;\n\
+                 impl Item {\n    pub fn c(&self) { crate::util::helper(); }\n}\n",
+            ),
+            ("src/util.rs", "pub fn helper() {}\n"),
+        ])
+        .await;
+
+        let b = callees(
+            &cg,
+            json!({ "node_id": struct_id(&cg, "Item", "src/b.rs").await }),
+        )
+        .await;
+        let a = callees(
+            &cg,
+            json!({ "node_id": struct_id(&cg, "Item", "src/a.rs").await }),
+        )
+        .await;
+
+        assert_eq!(names(&b["callees"]), ["helper"], "{b:#}");
+        assert_eq!(a["aggregated_from_members"], 0, "{a:#}");
+    }
+
+    #[tokio::test]
+    async fn a_partial_type_in_another_namespace_is_a_different_type() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(tmp.path().join(name), text).unwrap();
+        write(
+            "A1.cs",
+            "namespace Shop { static partial class Svc { static void One() { Util.Log(); } } }\n",
+        );
+        write(
+            "A2.cs",
+            "namespace Other { static partial class Svc { static void Two() { Repo.Save(); } } }\n",
+        );
+        write(
+            "U.cs",
+            "static class Util { public static void Log() {} }\n\
+             static class Repo { public static void Save() {} }\n",
+        );
+        let cg = TokenSave::init(tmp.path()).await.unwrap();
+        cg.index_all().await.unwrap();
+
+        let body = callees(&cg, json!({ "symbol": "Svc" })).await;
+
+        let mut lists: Vec<Vec<String>> = body["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|group| names(&group["callees"]))
+            .collect();
+        lists.sort();
+        assert_eq!(lists, [vec!["Log"], vec!["Save"]], "{body:#}");
     }
 
     #[tokio::test]
