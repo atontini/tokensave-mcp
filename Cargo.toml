@@ -2,7 +2,7 @@
 name = "tokensave-mcp"
 # Versioned independently of the `tokensave` CLI and of `tokensave-core`.
 # While the API is unstable, releases are 0.x and a minor bump may break it.
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 rust-version = "1.95.0"
 description = "MCP server, agent hooks and project registry shared by the TokenSave CLI and native agent plugins"
