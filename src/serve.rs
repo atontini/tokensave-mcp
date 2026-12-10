@@ -9,9 +9,9 @@
 //!    without an index gets no default project (#606);
 //! 2. the project that owns the working directory, opened through
 //!    [`ServeHost::open_implicit`];
-//! 3. the main checkout's counterpart of a linked worktree outside it;
-//! 4. the projects registered in the global database, matched against the
-//!    working directory;
+//! 3. the main checkout of a linked worktree, when it opts into sharing;
+//! 4. outside Git checkouts, the projects registered in the global database,
+//!    matched against the working directory;
 //! 5. the roots of the MCP `initialize` request, peeked from stdin and
 //!    replayed to the server.
 //!
@@ -163,10 +163,14 @@ pub async fn run(options: ServeOptions, host: &dyn ServeHost) -> Result<()> {
         // project a fallback would pick (#606).
         Err(_) if explicit_path => None,
         Err(_) => {
-            let mut fallback = resolve_serve_from_main_worktree();
+            let mut fallback = original_cwd
+                .as_deref()
+                .and_then(crate::worktree::shared_index_root);
             if fallback.is_none() {
                 let projects = registered.insert(load_registered_projects().await);
-                fallback = resolve_serve_from_global_db(projects);
+                fallback = original_cwd
+                    .as_deref()
+                    .and_then(|cwd| resolve_serve_from_global_db(projects, cwd));
                 if fallback.is_none() {
                     fallback =
                         resolve_serve_from_mcp_roots(&mut reader, &mut peeked_line, projects).await;
@@ -189,7 +193,7 @@ pub async fn run(options: ServeOptions, host: &dyn ServeHost) -> Result<()> {
         // `graph_root`.
         eprintln!(
             "{LOG_PREFIX} no TokenSave index found at '{}'; serving with no default project \
-             — tool calls must pass graph_root",
+             — run `tokensave init` in the intended checkout or pass graph_root explicitly",
             project_path.display()
         );
         let registered = match registered {
@@ -240,7 +244,21 @@ pub async fn run(options: ServeOptions, host: &dyn ServeHost) -> Result<()> {
         path_for_registry.as_deref(),
     );
 
-    let scope_prefix = original_cwd.and_then(|cwd| scope_prefix(&cwd, cg.project_root()));
+    let scope_prefix = original_cwd.and_then(|cwd| {
+        let root = cg
+            .project_root()
+            .canonicalize()
+            .unwrap_or_else(|_| cg.project_root().to_path_buf());
+        let cwd = cwd.canonicalize().unwrap_or(cwd);
+        // A shared index is scoped to the corresponding directory in its
+        // checkout. The physical nested-worktree directory is excluded from
+        // the main index by design.
+        let counterpart = (!explicit_path && cg.get_config().share_with_worktrees)
+            .then(|| crate::worktree::main_checkout_counterpart(&cwd))
+            .flatten()
+            .filter(|path| path.starts_with(&root));
+        scope_prefix(counterpart.as_deref().unwrap_or(&cwd), &root)
+    });
     let server = if explicit_path {
         McpServer::new_explicit_root(cg, scope_prefix).await
     } else {
@@ -371,18 +389,6 @@ pub async fn ensure_initialized(project_path: &Path) -> Result<TokenSave> {
     })
 }
 
-/// Fallback: when discovery from the working directory fails inside a linked
-/// git worktree that sits outside its main checkout, discover the project
-/// from the main checkout's equivalent path instead. A worktree nested inside
-/// the main checkout already reaches that index by walking up; this gives a
-/// sibling worktree the same answer, and the borrowed-worktree notice (#312)
-/// tells the agent which tree it is reading.
-fn resolve_serve_from_main_worktree() -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok()?;
-    let counterpart = crate::worktree::main_checkout_counterpart(&cwd)?;
-    crate::config::discover_project_root(&counterpart)
-}
-
 /// A project registered in the global database whose index still exists.
 struct RegisteredProject {
     /// The path as the global database recorded it.
@@ -444,9 +450,13 @@ fn probe_registered_project(path: String) -> Option<RegisteredProject> {
 /// directory. A project that contains it wins over one below it; among
 /// several, the most specific path wins. Several unrelated projects are
 /// ambiguous and resolve nothing.
-fn resolve_serve_from_global_db(registered: &[RegisteredProject]) -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok()?;
-    let cwd = cwd.canonicalize().unwrap_or(cwd);
+fn resolve_serve_from_global_db(registered: &[RegisteredProject], cwd: &Path) -> Option<PathBuf> {
+    // Registration is a convenience when the launcher has no checkout.
+    // It must not bypass checkout isolation or the host's auto-init policy.
+    if crate::worktree::CheckoutIdentity::resolve(cwd).is_some() {
+        return None;
+    }
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let selected = select_registered_project(registered, &cwd);
     if selected.is_none() && registered.len() > 1 {
         eprintln!("Multiple tokensave projects found — pass -p <path> to select one:");
