@@ -8,7 +8,7 @@
 //! child's stdout; [`response`] skips everything that is not JSON-RPC.
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -323,26 +323,76 @@ fn it_falls_back_to_the_mcp_roots_and_still_answers_initialize() {
 }
 
 #[test]
-fn a_linked_worktree_outside_the_main_checkout_borrows_its_index() {
+fn linked_worktrees_require_opt_in_to_share_the_main_index() {
     let parent = tempfile::tempdir().expect("parent dir");
-    let main: PathBuf = parent.path().join("main");
+    let main = parent.path().join("main");
     std::fs::create_dir_all(&main).expect("main dir");
-    git(&main, &["init", "-q"]);
+    git(&main, &["init", "-q", "-b", "main"]);
     index_project(&main);
     git(&main, &["add", "src"]);
     git(&main, &["commit", "-q", "-m", "fixture"]);
-    let linked = parent.path().join("linked");
-    git(
-        &main,
-        &["worktree", "add", "-q", &linked.to_string_lossy(), "HEAD"],
-    );
+    let external = parent.path().join("external space");
+    let nested = main.join("nested");
+    for linked in [&external, &nested] {
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &linked.to_string_lossy(),
+                "HEAD",
+            ],
+        );
+    }
     let home = tempfile::tempdir().expect("home");
-    let output = run(
-        server(&linked.join("src"), home.path()),
-        &session(&[], &[search_fixture()]),
-    );
+    register(home.path(), &[&main]);
+    for linked in [&external, &nested] {
+        let mut explicit = search_fixture();
+        explicit["id"] = json!(2);
+        explicit["params"]["arguments"]["graph_root"] = json!(main);
+        let output = run(
+            server(&linked.join("src"), home.path()),
+            &session(&[], &[search_fixture(), explicit]),
+        );
 
-    assert_served_the_fixture(&output);
+        assert!(output.status.success(), "serve failed: {}", output.stderr);
+        assert!(
+            output.stderr.contains(NO_DEFAULT_PROJECT),
+            "{}",
+            output.stderr
+        );
+        assert!(
+            output.stderr.contains("tokensave init"),
+            "{}",
+            output.stderr
+        );
+        assert!(response(&output.stdout, 1)["error"].is_object());
+        let explicit = response(&output.stdout, 2);
+        assert!(
+            explicit["result"].to_string().contains(FIXTURE_SYMBOL),
+            "{explicit}"
+        );
+        assert!(!tokensave_mcp::config::holds_project_index(linked));
+    }
+
+    let mut config = tokensave_mcp::config::load_config(&main).expect("load config");
+    config.share_with_worktrees = true;
+    tokensave_mcp::config::save_config(&main, &config).expect("save config");
+    for linked in [&external, &nested] {
+        let output = run(
+            server(&linked.join("src"), home.path()),
+            &session(&[], &[search_fixture()]),
+        );
+        assert_served_the_fixture(&output);
+        let shared = response(&output.stdout, 1);
+        assert!(
+            shared.to_string().contains("different git worktree"),
+            "{shared}"
+        );
+        assert!(!tokensave_mcp::config::holds_project_index(linked));
+    }
 }
 
 #[test]
