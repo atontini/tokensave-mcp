@@ -395,6 +395,101 @@ fn linked_worktrees_require_opt_in_to_share_the_main_index() {
     }
 }
 
+/// Exercise the selector over stdio with a server launched outside the project.
+#[test]
+fn graph_root_aliases_select_the_checkout_after_initialization() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let checkout = workspace.path().join("work").join("checkout with spaces");
+    std::fs::create_dir_all(&checkout).expect("checkout");
+    git(&checkout, &["init", "-q", "-b", "main"]);
+    let launcher = workspace.path().join("launcher");
+    std::fs::create_dir(&launcher).expect("launcher");
+    git(&launcher, &["init", "-q", "-b", "main"]);
+    let home = tempfile::tempdir().expect("home");
+
+    let canonical = checkout.canonicalize().expect("canonical checkout path");
+    let ordinary = dunce::simplified(&canonical);
+    #[cfg(windows)]
+    {
+        assert!(canonical.to_string_lossy().starts_with(r"\\?\"));
+        assert!(!ordinary.to_string_lossy().starts_with(r"\\?\"));
+    }
+    let status = |id, root: &Path| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "tokensave_status", "arguments": {"graph_root": root}}})
+    };
+    let before = run(
+        server(&launcher, home.path()),
+        &session(
+            &[],
+            &[
+                status(1, ordinary),
+                status(2, &canonical),
+                status(3, &canonical.join("missing directory")),
+            ],
+        ),
+    );
+    assert!(before.status.success(), "serve failed: {}", before.stderr);
+    for id in [1, 2] {
+        let reply = response(&before.stdout, id);
+        let message = reply["error"]["message"].as_str().expect("selector error");
+        assert!(
+            message.contains("not an initialized TokenSave project root")
+                && message.contains("tokensave init"),
+            "{reply}"
+        );
+    }
+    let missing = response(&before.stdout, 3);
+    let message = missing["error"]["message"]
+        .as_str()
+        .expect("missing-path error");
+    assert!(message.contains("could not be canonicalized"), "{missing}");
+    assert!(!message.contains("tokensave init"), "{missing}");
+    assert!(!tokensave_mcp::config::holds_project_index(&checkout));
+
+    index_project(&checkout);
+    let search = |id, root: &Path| {
+        let mut call = search_fixture();
+        call["id"] = json!(id);
+        call["params"]["arguments"]["graph_root"] = json!(root);
+        call
+    };
+    let after = run(
+        server(&launcher, home.path()),
+        &session(
+            &[],
+            &[
+                status(1, ordinary),
+                status(2, &canonical),
+                search(3, ordinary),
+                search(4, &canonical),
+            ],
+        ),
+    );
+    assert!(after.status.success(), "serve failed: {}", after.stderr);
+    for id in [1, 2] {
+        let reply = response(&after.stdout, id);
+        assert!(reply["result"].is_object(), "{reply}");
+    }
+    for id in [3, 4] {
+        let reply = response(&after.stdout, id);
+        let items = reply["result"]["content"]
+            .as_array()
+            .expect("search content");
+        assert!(
+            items
+                .iter()
+                .filter_map(|item| item["text"].as_str())
+                .any(|text| {
+                    text.contains("count: 1")
+                        && text.replace('\\', "/").contains("src/lib.rs")
+                        && text.contains(FIXTURE_SYMBOL)
+                }),
+            "{reply}"
+        );
+    }
+}
+
 #[test]
 fn an_explicit_path_without_an_index_gets_no_fallback() {
     let project = indexed_project();
