@@ -24,10 +24,11 @@ cargo fmt --check
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs tests on Linux, macOS and Windows, plus format
-and clippy. `CI OK` is the single required check.
+and Clippy checks. Every run also audits `Cargo.lock` with RustSec, failing on
+vulnerable, unsound or yanked dependencies. `CI OK` is the single required check.
 
 A `changes` job first runs `.github/scripts/non-code-only.sh`. When a change
-touches no code, the test and lint jobs are skipped and `CI OK` passes. A
+touches no code, the test and lint jobs are skipped. The audit still runs. A
 change touches no code when every changed file is one of:
 
 - Markdown outside `src/`, `tests/`, `build/`, `vendor/`, `examples/`,

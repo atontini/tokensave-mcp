@@ -58,6 +58,19 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets --all-features
 
+  audit:
+    name: RustSec audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-audit@0.22.2
+      - run: cargo-audit audit --deny unsound --deny yanked
+
   # Single required check for branch protection. A matrix job reports under
   # its expanded names (`Test (ubuntu-latest)`, ...), so require this job
   # instead of each platform. A failed or cancelled job fails the check. A
@@ -66,12 +79,13 @@ jobs:
   ci-ok:
     name: CI OK
     if: always()
-    needs: [changes, test, lint]
+    needs: [changes, test, lint, audit]
     runs-on: ubuntu-latest
     steps:
       - name: Fail unless every needed job succeeded
         if: >-
           needs.changes.result != 'success' ||
+          needs.audit.result != 'success' ||
           contains(needs.*.result, 'failure') ||
           contains(needs.*.result, 'cancelled') ||
           (contains(needs.*.result, 'skipped') &&

@@ -122,7 +122,11 @@ session started here cover this repository only.
 cargo test
 cargo clippy --all-targets
 cargo fmt --check
+cargo audit --deny unsound --deny yanked
 ```
+
+CI requires the RustSec audit even when tests and lint are skipped for
+documentation or a version-only change.
 
 Standalone builds compile only the tokensave-core lite languages; the final
 binary selects the language features. Library code avoids `unwrap` and

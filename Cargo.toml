@@ -29,7 +29,8 @@ libsql = { version = "0.10.0", default-features = false, features = ["core"] }
 tree-sitter = "0.26"
 dekobon-tree-sitter-groovy = "0.2"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+# 1.0.157 fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 toml = "1"
 yaml-rust2 = "0.10"
 tokio = { version = "1", features = ["full"] }
