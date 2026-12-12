@@ -32,7 +32,7 @@ Definition helpers add metadata that the server acts on:
 
 | Helper | `_meta` key | Effect |
 |---|---|---|
-| `def_always_load` | `anthropic/alwaysLoad` | Schema loaded into the model context up front. Today: `tokensave_search`, `tokensave_context`, `tokensave_callers`, `tokensave_status`. |
+| `def_always_load` | `anthropic/alwaysLoad` | Clients that support deferred schemas load `tokensave_search`, `tokensave_context` and `tokensave_callers` up front. |
 | `graph_scoped` | `tokensave/graphScoped` | Adds `graph_root` and `graph_branch` so the tool can query another indexed project. |
 | `local_graph_no_selectors` | `tokensave/localGraphNoSelectors` | Read-only tool on the served graph without selectors. Refused once the served branch has drifted from the working tree. |
 | `hidden` | `tokensave/hidden` | Alias kept callable but never listed. |

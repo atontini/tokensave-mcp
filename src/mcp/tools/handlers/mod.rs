@@ -1194,8 +1194,8 @@ mod tests {
             "tokensave_search must be alwaysLoad"
         );
         assert!(
-            always_load.contains(&"tokensave_status"),
-            "tokensave_status must be alwaysLoad"
+            !always_load.contains(&"tokensave_status"),
+            "tokensave_status should load on demand"
         );
         // The call-graph tool agents use (tokensave-dev/tokensave-cli#1367);
         // `callees` and `impact` stay deferred.
@@ -1205,8 +1205,8 @@ mod tests {
         );
         assert_eq!(
             always_load.len(),
-            4,
-            "exactly 4 tools should be alwaysLoad, got {:?}",
+            3,
+            "exactly 3 tools should be alwaysLoad, got {:?}",
             always_load
         );
     }

@@ -60,29 +60,24 @@ fn def_always_load(
 ///
 /// Like [`CONTEXT_DESCRIPTION`], these must stay constant: a changed byte
 /// invalidates the client's cached prompt prefix.
-const GRAPH_ROOT_DESCRIPTION: &str =
-    "Absolute root of another initialized project to query. Omit for the served project.";
+const GRAPH_ROOT_DESCRIPTION: &str = "Absolute root of another indexed project.";
 
 /// `graph_root` description for the tools that accept an array of roots.
 const GRAPH_ROOT_FEDERATED_DESCRIPTION: &str =
-    "Absolute root of another initialized project to query, or an array of roots to query \
-     together. Omit for the served project.";
+    "Absolute root or array of roots of other indexed projects.";
 
 /// `graph_branch` description.
-const GRAPH_BRANCH_DESCRIPTION: &str =
-    "Tracked branch to query within graph_root. Requires graph_root.";
+const GRAPH_BRANCH_DESCRIPTION: &str = "Tracked branch. Requires graph_root.";
 
 /// `path_include` description, shared by every tool with path filters.
 ///
 /// Schemas of always-loaded tools are re-sent on every model turn, so this
 /// is kept to one short sentence (Refs tokensave-dev/tokensave-cli#1367).
-const PATH_INCLUDE_DESCRIPTION: &str =
-    "Only results whose file path contains one of these substrings (e.g. \"src\").";
+const PATH_INCLUDE_DESCRIPTION: &str = "Keep paths containing any of these substrings.";
 
 /// `path_exclude` description, shared by every tool with path filters.
 const PATH_EXCLUDE_DESCRIPTION: &str =
-    "Skip results whose file path contains any of these substrings (e.g. \"vendor\"). \
-     Wins over path_include.";
+    "Exclude paths containing any of these substrings. Overrides path_include.";
 
 /// The cross-project rules that the `graph_root` descriptions no longer carry
 /// (#576). The server sends this once per session in its instructions.
@@ -862,8 +857,8 @@ pub(crate) fn is_always_load(def: &ToolDefinition) -> bool {
 }
 
 /// Returns only the tool definitions that are loaded into the model's context
-/// up front (`anthropic/alwaysLoad`: currently `tokensave_search`,
-/// `tokensave_context`, `tokensave_callers` and `tokensave_status`; see
+/// up front (`anthropic/alwaysLoad`: `tokensave_search`, `tokensave_context`
+/// and `tokensave_callers`; see
 /// tokensave-dev/tokensave-cli#1367).
 ///
 /// The remaining ~80 tools are deferred — their full schemas never enter the
@@ -898,9 +893,7 @@ fn def_search() -> ToolDefinition {
     def_always_load(
         "tokensave_search",
         "Search Symbols",
-        "Search for symbols (functions, structs, traits, etc.) in the code graph by name or keyword. \
-         Persistent noise (vendored trees, docs) can be suppressed project-wide via gitignore-style \
-         patterns in .tokensave/queryignore.",
+        "Find symbols by name or keyword. Use .tokensave/queryignore for persistent path exclusions.",
         json!({
             "type": "object",
             "properties": {
@@ -910,7 +903,7 @@ fn def_search() -> ToolDefinition {
                 },
                 "limit": {
                     "type": "number",
-                    "description": "Maximum number of results to return (default: 10)"
+                    "description": "Max results (default: 10)"
                 },
                 "path_include": {
                     "type": "array",
@@ -924,24 +917,24 @@ fn def_search() -> ToolDefinition {
                 },
                 "literal": {
                     "type": "boolean",
-                    "description": "Exact, case-sensitive substring search over source text; returns file:line matches with `total` and `truncated`. Default false."
+                    "description": "Search case-sensitive source substrings and return file:line matches (default: false)."
                 },
                 "format": {
                     "type": "string",
                     "enum": ["text", "json"],
-                    "description": "'text' (default, raw source) or 'json' (structured)."
+                    "description": "Default: text."
                 },
                 "ids": {
                     "type": "boolean",
-                    "description": "Include node IDs for a follow-up call. Default false."
+                    "description": "Include node IDs (default: false)."
                 },
                 "exact_total": {
                     "type": "boolean",
-                    "description": "Literal mode only. Default true: count every match. false stops at `limit` matches; `total` is then a lower bound (`total_exact: false`)."
+                    "description": "Literal only. false stops at limit matches and returns a lower bound (default: true)."
                 },
                 "timeout_ms": {
                     "type": "number",
-                    "description": "Literal mode only. Stop the scan after this many ms and answer with what was found (`timed_out: true`). Default 30000; 0 = no limit."
+                    "description": "Literal scan timeout in ms. Returns partial results on timeout (default: 30000, 0 disables)."
                 }
             },
             "required": ["query"]
@@ -988,12 +981,12 @@ fn def_context() -> ToolDefinition {
                 "task": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Task or question in plain English (required)"
+                    "description": "Task or question in plain English."
                 },
                 "query": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Legacy alias for task. Send only task. It takes precedence."
+                    "description": "Legacy alias. Prefer task, which takes precedence."
                 },
                 "max_nodes": {
                     "type": "number",
@@ -1001,38 +994,38 @@ fn def_context() -> ToolDefinition {
                 },
                 "include_code": {
                     "type": "boolean",
-                    "description": "Include code snippets for key symbols (default: false)"
+                    "description": "Include symbol snippets (default: false)."
                 },
                 "max_code_blocks": {
                     "type": "number",
-                    "description": "Maximum snippets with include_code (default: 5)"
+                    "description": "Max snippets (default: 5)."
                 },
                 "max_code_lines": {
                     "type": "number",
-                    "description": "Lines per snippet (max 1000; about 1500 bytes at most)"
+                    "description": "Lines per snippet (max: 1000, about 1500 bytes)."
                 },
                 "mode": {
                     "type": "string",
                     "enum": ["explore", "plan"],
-                    "description": "'explore' (default) or 'plan' (adds extension points, dependency order, test coverage)"
+                    "description": "Default: explore. plan adds extension points, test coverage and dependency order."
                 },
                 "keywords": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Synonyms searched one by one when the task's terms may not match symbol names, e.g. [\"login\", \"session\", \"token\"] for authentication."
+                    "description": "Search these alternate terms individually."
                 },
                 "exclude_node_ids": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Node IDs to skip: pass seen_node_ids from the previous call"
+                    "description": "Skip node IDs already seen."
                 },
                 "merge_adjacent": {
                     "type": "boolean",
-                    "description": "Merge adjacent or overlapping code blocks of one file (default: false)"
+                    "description": "Merge touching snippets per file (default: false)."
                 },
                 "max_per_file": {
                     "type": "number",
-                    "description": "Maximum symbols per file (default: max_nodes/3, minimum 3)"
+                    "description": "Max symbols per file (default: max_nodes/3, at least 3)."
                 },
                 "path_include": {
                     "type": "array",
@@ -1053,10 +1046,10 @@ fn def_context() -> ToolDefinition {
 }
 
 fn def_status() -> ToolDefinition {
-    def_always_load(
+    def(
         "tokensave_status",
         "Graph Status",
-        "Return aggregate statistics about the code graph (node/edge/file counts, DB size, etc.).",
+        "Check index freshness and graph statistics.",
         json!({
             "type": "object",
             "properties": {}
@@ -1269,38 +1262,34 @@ fn def_callers() -> ToolDefinition {
     def_always_load(
         "tokensave_callers",
         "Callers",
-        "Find callers of a function, method or other node, named by `node_id` or \
-         `symbol`. Direct results list every extracted call to the target's name: \
-         `references` label each site `confirmed`, `other`, `ambiguous` or \
-         `unresolved`, and uncertain sites carry `to_read: true`. Each caller has \
-         `depth`, `lines` (its call sites) and `def_line`/`end_line`; \
-         trait-dispatched callers are tagged `dispatch_via_trait: true`.",
+        "Find callers by node ID or symbol. Direct results classify call sites as \
+         confirmed, other, ambiguous or unresolved. Read uncertain sites marked `to_read: true`.",
         json!({
             "type": "object",
             "properties": {
                 "node_id": {
                     "type": "string",
-                    "description": "Node ID of the target. Takes precedence over `symbol`; one of the two is required."
+                    "description": "Target node ID. Supply this or symbol. ID takes precedence."
                 },
                 "symbol": {
                     "type": "string",
-                    "description": "Symbol name instead of node_id, e.g. 'RefreshAsync' or 'Coordinator::RefreshAsync' (trailing segments match). Overloads are answered together."
+                    "description": "Target's short or qualified name. Trailing segments match, including overloads."
                 },
                 "max_matches": {
                     "type": "number",
-                    "description": "When `symbol` matches several symbols, answer up to this many, one group each (default: 3, max: 20); the rest are listed for a follow-up by node_id."
+                    "description": "Max target groups (default: 3, max: 20). Remaining matches list IDs."
                 },
                 "limit": {
                     "type": "number",
-                    "description": "Maximum callers and call references per match (default: 50, max: 500); truncation is reported."
+                    "description": "Max callers and references per target (default: 50, max: 500)."
                 },
                 "max_depth": {
                     "type": "number",
-                    "description": "Traversal depth, 1-10 (default: 1 = direct callers). Higher values add transitive callers."
+                    "description": "Caller depth 1–10 (default: 1, direct only)."
                 },
                 "resolve_dispatch": {
                     "type": "boolean",
-                    "description": "If true (default), include callers through the trait method."
+                    "description": "Include trait-dispatched callers (default: true)."
                 }
             }
         }),
@@ -4277,16 +4266,11 @@ mod tests {
         let primary = get_always_load_tool_definitions();
         let names: Vec<&str> = primary.iter().map(|d| d.name.as_str()).collect();
         // Exactly the tools built via `def_always_load`, in `get_tool_definitions`
-        // push order. `callees` and `impact` were deferred again and `callers`
-        // made eager by tokensave-dev/tokensave-cli#1367.
+        // push order. `status`, `callees` and `impact` remain discoverable as
+        // core tools without paying for their schemas on every turn.
         assert_eq!(
             names,
-            [
-                "tokensave_search",
-                "tokensave_context",
-                "tokensave_callers",
-                "tokensave_status"
-            ]
+            ["tokensave_search", "tokensave_context", "tokensave_callers"]
         );
         // Every returned def actually carries the alwaysLoad marker...
         assert!(primary.iter().all(is_always_load));

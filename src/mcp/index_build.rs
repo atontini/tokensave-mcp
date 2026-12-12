@@ -31,6 +31,16 @@ pub(crate) fn applies_to(tool_name: &str) -> bool {
     !REPORTS_BUILD_ITSELF.contains(&tool_name)
 }
 
+/// Full and line reads use the working tree directly. Map and signatures read
+/// the index and still need freshness diagnostics.
+pub(crate) fn reads_live_file(tool_name: &str, arguments: &Value) -> bool {
+    tool_name == "tokensave_read"
+        && matches!(
+            arguments.get("mode").and_then(Value::as_str),
+            None | Some("full" | "lines")
+        )
+}
+
 /// Adds the warning and the `_meta` marker to `result`, a tool result object.
 pub(crate) fn annotate(result: &mut Value) {
     if let Some(obj) = result.as_object_mut() {
@@ -46,7 +56,7 @@ pub(crate) fn annotate(result: &mut Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::{annotate, applies_to, RESULT_META_KEY, WARNING};
+    use super::{annotate, applies_to, reads_live_file, RESULT_META_KEY, WARNING};
     use serde_json::json;
 
     #[test]
@@ -56,6 +66,22 @@ mod tests {
         assert!(!applies_to("tokensave_search_batch"));
         assert!(applies_to("tokensave_context"));
         assert!(applies_to("tokensave_callers"));
+    }
+
+    #[test]
+    fn workflow_and_markdown_source_reads_are_live_but_symbol_reads_use_the_index() {
+        for args in [
+            json!({"file": ".github/workflows/release-smoke.yml"}),
+            json!({"file": "RELEASE-SMOKE.md", "mode": "full"}),
+            json!({"path": "RELEASE-SMOKE.md", "lines": "1-10"}),
+            json!({"file": "RELEASE-SMOKE.md", "mode": "lines", "start_line": 1}),
+        ] {
+            assert!(reads_live_file("tokensave_read", &args));
+        }
+        for mode in ["map", "signatures"] {
+            assert!(!reads_live_file("tokensave_read", &json!({"mode": mode})));
+        }
+        assert!(!reads_live_file("tokensave_context", &json!({})));
     }
 
     #[test]
