@@ -13,7 +13,7 @@
 //! belong to the caller.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -145,7 +145,7 @@ pub(crate) fn projects_for_roots(uris: &[String]) -> Vec<PathBuf> {
         let Some(path) = root_uri_to_path(uri).filter(|path| path.is_absolute()) else {
             continue;
         };
-        let Some(project) = crate::config::discover_project_root(&path) else {
+        let Some(project) = discover_project_for_root(&path) else {
             continue;
         };
         // Two roots inside one project select it once.
@@ -154,6 +154,13 @@ pub(crate) fn projects_for_roots(uris: &[String]) -> Vec<PathBuf> {
         }
     }
     projects
+}
+
+/// Discovers the indexed ancestor of a local MCP root. A symlink to a
+/// subdirectory has different lexical ancestors from its target.
+pub(crate) fn discover_project_for_root(root: &Path) -> Option<PathBuf> {
+    let resolved = dunce::canonicalize(root).ok();
+    crate::config::discover_project_root(resolved.as_deref().unwrap_or(root))
 }
 
 /// Converts an MCP `roots` entry into a filesystem path.
@@ -290,6 +297,23 @@ mod tests {
         path.unwrap_or_else(|| PathBuf::from("<none>"))
             .to_string_lossy()
             .replace('\\', "/")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_a_project_subdirectory_selects_the_indexed_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let nested = project.join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        let state = crate::config::get_tokensave_dir(&project);
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("tokensave.db"), b"").unwrap();
+        let link = temp.path().join("linked-src");
+        std::os::unix::fs::symlink(nested, &link).unwrap();
+
+        let roots = [format!("file://{}", link.display())];
+        assert_eq!(super::projects_for_roots(&roots), [project]);
     }
 
     #[test]

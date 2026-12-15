@@ -413,7 +413,9 @@ enum ServedProjects<'a> {
 /// capability, so a call without `graph_root` uses them.
 fn no_default_project_message(registered: &[String], client_roots: bool) -> String {
     let choices = if registered.is_empty() {
-        "No projects are registered yet; run `tokensave init` in a project first.".to_string()
+        "The server found no usable registered projects at startup. Run `tokensave init` in an \
+         unindexed checkout, or restart the server to refresh its registered project list."
+            .to_string()
     } else {
         format!(
             "Pass graph_root with one of the registered projects: {}.",

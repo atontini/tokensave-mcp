@@ -312,9 +312,16 @@ fn it_falls_back_to_the_mcp_roots_and_still_answers_initialize() {
     let project = indexed_project();
     let cwd = tempfile::tempdir().expect("cwd");
     let home = tempfile::tempdir().expect("home");
+    let src = project.path().join("src");
+    #[cfg(unix)]
+    let src = {
+        let linked = cwd.path().join("linked-src");
+        std::os::unix::fs::symlink(src, &linked).expect("symlink the project subdirectory");
+        linked
+    };
     let output = run(
         server(cwd.path(), home.path()),
-        &session(&[&project.path().join("src")], &[search_fixture()]),
+        &session(&[&src], &[search_fixture()]),
     );
 
     // `assert_served_the_fixture` also checks the reply to the peeked

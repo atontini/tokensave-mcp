@@ -531,7 +531,7 @@ async fn resolve_serve_from_mcp_roots(
             log_root_choice(Level::Info, "root_registered", &hit.to_string_lossy());
             return Some(hit);
         }
-        if let Some(discovered) = crate::config::discover_project_root(&root_path) {
+        if let Some(discovered) = crate::mcp::roots::discover_project_for_root(&root_path) {
             log_root_choice(
                 Level::Info,
                 "root_discovered",
