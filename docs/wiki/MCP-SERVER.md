@@ -60,7 +60,7 @@ tool must be in it.
 
 | Area | Content |
 |---|---|
-| `analysis` | Quality metrics and audits, dependencies, vulnerability reachability. |
+| `analysis` | Quality metrics and audits, index verification, dependencies, vulnerability reachability. |
 | `edit` | Symbol and line edits, ast-grep rewrite, rename. |
 | `git` | Commit, PR, diff, blame, log, changelog, affected tests, tracked branches. |
 | `memory` | Session notes and recorded decisions. |
@@ -80,6 +80,28 @@ of roots and merge results by rank. Roots that are worktrees of a repository
 already named are collapsed, and the response says which. Whole-graph
 analyses reject an array, because the union of two graphs is not a bigger
 answer. `graph_branch` selects a tracked branch within `graph_root`.
+
+## Index verification
+
+Discover `tokensave_verify` through the `analysis` area of `tokensave_more` or
+a full tool listing. Call it with `{}` to verify the default project or the
+single project selected from MCP client roots. Pass an absolute `project_root`
+to name the served project or one registered with TokenSave, including a
+registered project whose index cannot be opened. The verifier checks the
+index for the project's current checkout.
+
+The tool returns `project_root`, `exit_code`, and `report` in
+`structuredContent` and as JSON in the text content. The exit codes match the
+CLI quick verify command: `0` for a clean check, `1` for a completed check with
+findings, and `2` for an incomplete check. The report includes the number of
+files checked, findings, omitted diagnostics, and up to 20 diagnostics with
+remediation steps.
+
+Verification uses the same read-only quick checks as the CLI: database
+health, graph consistency, and source modification times. An active sync
+produces a retry diagnostic. The server runs one verification worker at a
+time and returns a timeout diagnostic if the check takes more than 10 seconds.
+The worker releases its slot when the database check finishes.
 
 ## Schema rules
 

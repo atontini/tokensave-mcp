@@ -168,6 +168,11 @@ fn search_fixture() -> Value {
         "params": {"name": "tokensave_search", "arguments": {"query": FIXTURE_SYMBOL}}})
 }
 
+fn verify_request(arguments: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "tokensave_verify", "arguments": arguments}})
+}
+
 /// The JSON-RPC response with `id`, from the server's stdout. libtest's
 /// `test serve_child ... ` has no newline, so the first message shares its
 /// line; each line is read from its first `{`.
@@ -522,4 +527,126 @@ fn the_disable_variable_stops_serve_before_it_answers() {
         "stdout: {}",
         output.stdout
     );
+}
+
+#[test]
+fn verify_reports_source_drift_without_syncing() {
+    let project = indexed_project();
+    let home = tempfile::tempdir().expect("home");
+    let run_verify = || {
+        let output = run(
+            server(project.path(), home.path()),
+            &session(&[], &[verify_request(json!({}))]),
+        );
+        assert!(output.status.success(), "serve failed: {}", output.stderr);
+        let reply = response(&output.stdout, 1);
+        let result = &reply["result"];
+        let text = result["content"][0]["text"].as_str().expect("text result");
+        assert_eq!(
+            serde_json::from_str::<Value>(text).expect("JSON text result"),
+            result["structuredContent"]
+        );
+        result["structuredContent"].clone()
+    };
+
+    let clean = run_verify();
+    assert_eq!(clean["exit_code"], 0, "{clean}");
+    assert_eq!(clean["report"]["checked_files"], 1, "{clean}");
+
+    // Start outside the now-stale project so startup catch-up cannot refresh it.
+    let launcher = tempfile::tempdir().expect("launcher");
+    git(launcher.path(), &["init", "-q", "-b", "main"]);
+    register(home.path(), &[project.path()]);
+    let source = project.path().join("src/lib.rs");
+    std::fs::write(
+        &source,
+        "pub fn modified() {}
+",
+    )
+    .expect("edit source");
+    std::fs::File::options()
+        .write(true)
+        .open(&source)
+        .expect("open source")
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+        .expect("set distinct mtime");
+    for _ in 0..2 {
+        let output = run(
+            server(launcher.path(), home.path()),
+            &session(
+                &[],
+                &[verify_request(json!({"project_root": project.path()}))],
+            ),
+        );
+        assert!(output.status.success(), "serve failed: {}", output.stderr);
+        let reply = response(&output.stdout, 1);
+        let drift = &reply["result"]["structuredContent"];
+        assert_eq!(drift["exit_code"], 1, "{reply}");
+        assert_eq!(
+            drift["report"]["diagnostics"][0]["code"], "SOURCE_STALE",
+            "{reply}"
+        );
+    }
+}
+
+#[test]
+fn verify_diagnoses_unopenable_registered_indexes_and_rejects_other_roots() {
+    let project = tempfile::tempdir().expect("project");
+    let launcher = tempfile::tempdir().expect("launcher");
+    let home = tempfile::tempdir().expect("home");
+    let verify = |arguments, path| {
+        let mut command = server(launcher.path(), home.path());
+        command.env(CHILD_PATH_ENV, launcher.path());
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        let output = run(command, &session(&[], &[verify_request(arguments)]));
+        assert!(output.status.success(), "serve failed: {}", output.stderr);
+        response(&output.stdout, 1)
+    };
+
+    let args = json!({"project_root": project.path()});
+    let refused = verify(args.clone(), Some(""));
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+
+    register(home.path(), &[project.path()]);
+    let uninitialized = verify(args.clone(), Some(""));
+    let report = &uninitialized["result"]["structuredContent"];
+    assert_eq!(report["exit_code"], 2, "{uninitialized}");
+    assert_eq!(
+        report["report"]["diagnostics"][0]["code"],
+        "PROJECT_NOT_INITIALIZED"
+    );
+    let state = tokensave_mcp::config::get_tokensave_dir(project.path());
+    assert!(!state.exists(), "{uninitialized}");
+    std::fs::create_dir_all(&state).expect("create project state");
+    std::fs::write(state.join("config.json"), "{}").expect("write project config");
+
+    let lock = tokensave_mcp::tokensave::try_acquire_sync_lock(project.path()).expect("sync lock");
+    // The core lock probe uses the platform's process-listing utility.
+    let syncing = verify(args.clone(), None);
+    let report = &syncing["result"]["structuredContent"];
+    assert_eq!(report["exit_code"], 2, "{syncing}");
+    assert_eq!(
+        report["report"]["diagnostics"][0]["code"],
+        "SYNC_IN_PROGRESS"
+    );
+    drop(lock);
+
+    let missing = verify(args.clone(), Some(""));
+    let report = &missing["result"]["structuredContent"];
+    assert_eq!(report["exit_code"], 2, "{missing}");
+    assert_eq!(
+        report["report"]["diagnostics"][0]["code"],
+        "DATABASE_MISSING"
+    );
+
+    let db = state.join("tokensave.db");
+    let invalid = vec![b'x'; 4096];
+    std::fs::write(&db, &invalid).expect("write corrupt index");
+    let corrupt = verify(args, Some(""));
+    let report = &corrupt["result"]["structuredContent"];
+    assert_eq!(report["exit_code"], 2, "{corrupt}");
+    assert_eq!(report["report"]["diagnostics"][0]["code"], "VERIFY_FAILED");
+    assert_eq!(std::fs::read(db).expect("read corrupt index"), invalid);
 }

@@ -8,6 +8,7 @@ pub(crate) mod constants;
 pub(crate) mod graph_scope;
 pub(crate) mod index_build;
 pub(crate) mod index_completeness;
+mod index_verify;
 
 /// Opt-in filesystem watcher for `serve` (#937).
 pub mod fs_watch;

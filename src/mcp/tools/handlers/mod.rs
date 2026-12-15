@@ -1003,9 +1003,9 @@ mod tests {
         // tool that will instantly fail. The count and the per-tool checks
         // below adapt to the host's capability set.
         let expected_total = if super::super::definitions::ast_grep_available() {
-            93
+            94
         } else {
-            92
+            93
         };
         assert_eq!(tools.len(), expected_total);
 
@@ -1029,6 +1029,7 @@ mod tests {
         assert!(tool_names.contains(&"tokensave_impact"));
         assert!(tool_names.contains(&"tokensave_node"));
         assert!(tool_names.contains(&"tokensave_status"));
+        assert!(tool_names.contains(&"tokensave_verify"));
         assert!(tool_names.contains(&"tokensave_imports"));
         assert!(tool_names.contains(&"tokensave_files"));
         assert!(tool_names.contains(&"tokensave_affected"));

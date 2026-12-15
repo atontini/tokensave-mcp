@@ -242,6 +242,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
         graph_scoped(def_impact()),
         graph_scoped(def_node()),
         graph_scoped(def_status()),
+        def_verify(),
         graph_scoped(def_files()),
         graph_scoped(def_dotnet()),
         def_affected(),
@@ -429,7 +430,8 @@ pub fn tool_capability(name: &str) -> Option<ToolCapability> {
         | "tokensave_todos"
         | "tokensave_type_hierarchy"
         | "tokensave_unsafe_patterns"
-        | "tokensave_unused_imports" => Some(ReadOnly),
+        | "tokensave_unused_imports"
+        | "tokensave_verify" => Some(ReadOnly),
         "tokensave_ast_grep_rewrite"
         | "tokensave_create_file"
         | "tokensave_delete_symbol"
@@ -533,6 +535,7 @@ pub const TOOL_AREAS: &[(&str, &str, &[&str])] = &[
             "tokensave_todos",
             "tokensave_diagnostics",
             "tokensave_diagnose",
+            "tokensave_verify",
             "tokensave_inheritance_depth",
             "tokensave_dependency_depth",
             "tokensave_dependencies",
@@ -1053,6 +1056,24 @@ fn def_status() -> ToolDefinition {
         json!({
             "type": "object",
             "properties": {}
+        }),
+    )
+}
+
+fn def_verify() -> ToolDefinition {
+    def(
+        "tokensave_verify",
+        "Verify Project Index",
+        "Run read-only database, graph structure, and source freshness checks for one project.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_root": {
+                    "type": "string",
+                    "description": "Absolute root of the served or registered project. Omit to use the default project or the project selected by MCP client roots."
+                }
+            },
+            "additionalProperties": false
         }),
     )
 }
@@ -3754,6 +3775,8 @@ mod tests {
             "tokensave_session_recall",
             "tokensave_session_start",
             "tokensave_str_replace",
+            // Diagnoses the on-disk checkout without opening the served graph.
+            "tokensave_verify",
         ]
         .into_iter()
         .collect::<BTreeSet<_>>();
