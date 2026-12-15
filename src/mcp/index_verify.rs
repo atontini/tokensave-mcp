@@ -43,7 +43,7 @@ pub(super) async fn run(root: PathBuf) -> Value {
             "Retry after the running verification finishes.",
         ),
     };
-    response(root, report)
+    response(&root, report)
 }
 
 async fn inspect(root: &Path) -> Report {
@@ -96,11 +96,11 @@ fn incomplete(code: &'static str, action: &'static str) -> Report {
     }
 }
 
-fn response(root: PathBuf, mut report: Report) -> Value {
+fn response(root: &Path, mut report: Report) -> Value {
     report.omitted += report.diagnostics.len().saturating_sub(MAX_DIAGNOSTICS) as u64;
     report.diagnostics.truncate(MAX_DIAGNOSTICS);
     let summary = json!({
-        "project_root": root,
+        "project_root": root.to_string_lossy(),
         "exit_code": report.exit_code(),
         "report": report,
     });
