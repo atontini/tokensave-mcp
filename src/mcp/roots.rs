@@ -312,8 +312,14 @@ mod tests {
         let link = temp.path().join("linked-src");
         std::os::unix::fs::symlink(nested, &link)?;
 
+        // The link's target is resolved, so the project comes back in its
+        // canonical spelling (macOS temp dirs live under `/var`, a symlink
+        // to `/private/var`).
         let roots = [format!("file://{}", link.display())];
-        assert_eq!(super::projects_for_roots(&roots), [project]);
+        assert_eq!(
+            super::projects_for_roots(&roots),
+            [dunce::canonicalize(&project)?]
+        );
         Ok(())
     }
 
