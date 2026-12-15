@@ -1309,6 +1309,68 @@ impl McpServer {
         }
     }
 
+    async fn handle_verify(&self, id: Value, arguments: Value) -> JsonRpcResponse {
+        let options: super::index_verify::Options = match serde_json::from_value(arguments) {
+            Ok(options) => options,
+            Err(error) => {
+                return JsonRpcResponse::error(id, ErrorCode::InvalidParams, error.to_string());
+            }
+        };
+        let root = if let Some(requested) = options.project_root {
+            if !requested.is_absolute() {
+                return JsonRpcResponse::error(
+                    id,
+                    ErrorCode::InvalidParams,
+                    "project_root must be an absolute path".to_owned(),
+                );
+            }
+            let key = crate::global_db::normalize_project_key(&requested);
+            let is_served = self
+                .served_root()
+                .is_some_and(|root| crate::global_db::normalize_project_key(root) == key);
+            let is_registered = if is_served {
+                false
+            } else if let Some(db) = &self.global_db {
+                db.list_project_paths().await.contains(&key)
+            } else {
+                false
+            };
+            if !is_served && !is_registered {
+                return JsonRpcResponse::error(
+                    id,
+                    ErrorCode::InvalidParams,
+                    "project_root must name the served project or a registered project".to_owned(),
+                );
+            }
+            PathBuf::from(key)
+        } else if let Some(root) = self.served_root() {
+            root.to_path_buf()
+        } else {
+            match self.project_from_client_roots().await {
+                Ok(Some(root)) => root,
+                Ok(None) => {
+                    return JsonRpcResponse::error(
+                        id,
+                        ErrorCode::InvalidRequest,
+                        "No default project. Pass project_root for a registered project."
+                            .to_owned(),
+                    );
+                }
+                Err(reason) => {
+                    return JsonRpcResponse::error(id, ErrorCode::InvalidRequest, reason);
+                }
+            }
+        };
+        if !root.is_dir() {
+            return JsonRpcResponse::error(
+                id,
+                ErrorCode::InvalidParams,
+                "The project root is unavailable. Check its path and permissions.".to_owned(),
+            );
+        }
+        JsonRpcResponse::success(id, super::index_verify::run(root).await)
+    }
+
     /// Whether savings are surfaced to the agent: the project's setting, or
     /// the built-in default when there is no project (#606).
     fn report_savings(&self) -> bool {
@@ -3533,6 +3595,12 @@ impl McpServer {
                 .any(|definition| definition.name == tool_name)
         {
             return Self::disabled_area_result(id, tool_area(tool_name), Some(tool_name));
+        }
+
+        // Verify the on-disk state before opening a graph, taking a branch
+        // lease or running automatic freshness work.
+        if tool_name == "tokensave_verify" {
+            return self.handle_verify(id, arguments).await;
         }
 
         let has_selector = arguments.as_object().is_some_and(|object| {
