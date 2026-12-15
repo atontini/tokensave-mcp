@@ -301,19 +301,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlink_to_a_project_subdirectory_selects_the_indexed_ancestor() {
-        let temp = tempfile::tempdir().unwrap();
+    fn symlink_to_a_project_subdirectory_selects_the_indexed_ancestor() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
         let project = temp.path().join("project");
         let nested = project.join("src");
-        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&nested)?;
         let state = crate::config::get_tokensave_dir(&project);
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(state.join("tokensave.db"), b"").unwrap();
+        std::fs::create_dir_all(&state)?;
+        std::fs::write(state.join("tokensave.db"), b"")?;
         let link = temp.path().join("linked-src");
-        std::os::unix::fs::symlink(nested, &link).unwrap();
+        std::os::unix::fs::symlink(nested, &link)?;
 
         let roots = [format!("file://{}", link.display())];
         assert_eq!(super::projects_for_roots(&roots), [project]);
+        Ok(())
     }
 
     #[test]
