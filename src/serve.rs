@@ -413,6 +413,7 @@ impl RegisteredProject {
 /// (#606).
 async fn load_registered_projects() -> Vec<RegisteredProject> {
     let Some(gdb) = crate::global_db::GlobalDb::open().await else {
+        eprintln!("{LOG_PREFIX} could not open the global project registry at startup");
         return Vec::new();
     };
     let mut paths = gdb.list_project_paths().await;

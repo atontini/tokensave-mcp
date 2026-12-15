@@ -156,11 +156,16 @@ pub(crate) fn projects_for_roots(uris: &[String]) -> Vec<PathBuf> {
     projects
 }
 
-/// Discovers the indexed ancestor of a local MCP root. A symlink to a
-/// subdirectory has different lexical ancestors from its target.
+/// Finds the indexed ancestor of a local MCP root in its original path
+/// spelling. If discovery fails, follow symlinks and check the target's ancestors.
 pub(crate) fn discover_project_for_root(root: &Path) -> Option<PathBuf> {
-    let resolved = dunce::canonicalize(root).ok();
-    crate::config::discover_project_root(resolved.as_deref().unwrap_or(root))
+    crate::config::discover_project_root(root).or_else(|| {
+        let resolved = dunce::canonicalize(root).ok()?;
+        if resolved == root {
+            return None;
+        }
+        crate::config::discover_project_root(&resolved)
+    })
 }
 
 /// Converts an MCP `roots` entry into a filesystem path.
@@ -301,7 +306,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlink_to_a_project_subdirectory_selects_the_indexed_ancestor() -> std::io::Result<()> {
+    fn workspace_roots_keep_their_project_path_and_follow_symlinks_on_miss() -> std::io::Result<()>
+    {
         let temp = tempfile::tempdir()?;
         let project = temp.path().join("project");
         let nested = project.join("src");
@@ -309,6 +315,11 @@ mod tests {
         let state = crate::config::get_tokensave_dir(&project);
         std::fs::create_dir_all(&state)?;
         std::fs::write(state.join("tokensave.db"), b"")?;
+        let alias = temp.path().join("project-alias");
+        std::os::unix::fs::symlink(&project, &alias)?;
+        let alias_root = [format!("file://{}/src", alias.display())];
+        assert_eq!(super::projects_for_roots(&alias_root), [alias]);
+
         let link = temp.path().join("linked-src");
         std::os::unix::fs::symlink(nested, &link)?;
 

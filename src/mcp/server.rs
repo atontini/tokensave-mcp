@@ -413,8 +413,8 @@ enum ServedProjects<'a> {
 /// capability, so a call without `graph_root` uses them.
 fn no_default_project_message(registered: &[String], client_roots: bool) -> String {
     let choices = if registered.is_empty() {
-        "The server found no usable registered projects at startup. Run `tokensave init` in an \
-         unindexed checkout, or restart the server to refresh its registered project list."
+        "Run `tokensave init` in an unindexed checkout. If your project was registered after the \
+         server started, restart the server to refresh the list."
             .to_string()
     } else {
         format!(
@@ -4630,6 +4630,15 @@ mod idle_timeout_tests {
 #[cfg(test)]
 mod startup_metadata_tests {
     use super::*;
+
+    #[test]
+    fn empty_startup_registry_suggests_init_then_restart() {
+        let message = no_default_project_message(&[], false);
+        assert!(message.contains(
+            "Run `tokensave init` in an unindexed checkout. If your project was registered after \
+             the server started, restart the server to refresh the list."
+        ));
+    }
 
     #[tokio::test]
     async fn startup_metadata_preserves_registry_routing_and_schema_cost() {
