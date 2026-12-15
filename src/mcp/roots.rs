@@ -13,7 +13,7 @@
 //! belong to the caller.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -145,7 +145,7 @@ pub(crate) fn projects_for_roots(uris: &[String]) -> Vec<PathBuf> {
         let Some(path) = root_uri_to_path(uri).filter(|path| path.is_absolute()) else {
             continue;
         };
-        let Some(project) = crate::config::discover_project_root(&path) else {
+        let Some(project) = discover_project_for_root(&path) else {
             continue;
         };
         // Two roots inside one project select it once.
@@ -154,6 +154,18 @@ pub(crate) fn projects_for_roots(uris: &[String]) -> Vec<PathBuf> {
         }
     }
     projects
+}
+
+/// Finds the indexed ancestor of a local MCP root in its original path
+/// spelling. If discovery fails, follow symlinks and check the target's ancestors.
+pub(crate) fn discover_project_for_root(root: &Path) -> Option<PathBuf> {
+    crate::config::discover_project_root(root).or_else(|| {
+        let resolved = dunce::canonicalize(root).ok()?;
+        if resolved == root {
+            return None;
+        }
+        crate::config::discover_project_root(&resolved)
+    })
 }
 
 /// Converts an MCP `roots` entry into a filesystem path.
@@ -290,6 +302,36 @@ mod tests {
         path.unwrap_or_else(|| PathBuf::from("<none>"))
             .to_string_lossy()
             .replace('\\', "/")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_roots_keep_their_project_path_and_follow_symlinks_on_miss() -> std::io::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().join("project");
+        let nested = project.join("src");
+        std::fs::create_dir_all(&nested)?;
+        let state = crate::config::get_tokensave_dir(&project);
+        std::fs::create_dir_all(&state)?;
+        std::fs::write(state.join("tokensave.db"), b"")?;
+        let alias = temp.path().join("project-alias");
+        std::os::unix::fs::symlink(&project, &alias)?;
+        let alias_root = [format!("file://{}/src", alias.display())];
+        assert_eq!(super::projects_for_roots(&alias_root), [alias]);
+
+        let link = temp.path().join("linked-src");
+        std::os::unix::fs::symlink(nested, &link)?;
+
+        // The link's target is resolved, so the project comes back in its
+        // canonical spelling (macOS temp dirs live under `/var`, a symlink
+        // to `/private/var`).
+        let roots = [format!("file://{}", link.display())];
+        assert_eq!(
+            super::projects_for_roots(&roots),
+            [dunce::canonicalize(&project)?]
+        );
+        Ok(())
     }
 
     #[test]

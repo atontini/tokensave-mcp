@@ -25,6 +25,7 @@ const CHILD_REPORTING_HOST_ENV: &str = "TOKENSAVE_MCP_TEST_SERVE_REPORTING_HOST"
 /// Written to stderr by [`ReportingHost::on_project_opened`].
 const OPENED_MARKER: &str = "test host: project opened at";
 const NO_DEFAULT_PROJECT: &str = "serving with no default project";
+const REGISTRY_OPEN_ERROR: &str = "could not open the global project registry at startup";
 /// Upper bound for one server run; indexing happens before the spawn.
 const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 const FIXTURE_SYMBOL: &str = "serve_fixture_marker";
@@ -271,6 +272,7 @@ fn without_any_project_it_serves_with_no_default_project() {
         "stderr: {}",
         output.stderr
     );
+    assert!(!output.stderr.contains(REGISTRY_OPEN_ERROR));
     let tools = &response(&output.stdout, 1)["result"]["tools"];
     assert!(
         tools.as_array().is_some_and(|tools| !tools.is_empty()),
@@ -280,6 +282,23 @@ fn without_any_project_it_serves_with_no_default_project() {
         !tokensave_mcp::config::get_tokensave_dir(cwd.path()).exists(),
         "the default host must never initialize a repository"
     );
+}
+
+#[test]
+fn unavailable_registry_is_reported_and_startup_still_answers() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let home = tempfile::tempdir().expect("home");
+    let registry_dir = tokensave_mcp::config::get_global_tokensave_dir(home.path());
+    std::fs::create_dir_all(registry_dir.join("global.db")).expect("block opening global.db");
+    let output = run(server(cwd.path(), home.path()), &session(&[], &[]));
+
+    assert!(output.status.success(), "serve failed: {}", output.stderr);
+    assert!(
+        output.stderr.contains(REGISTRY_OPEN_ERROR),
+        "{}",
+        output.stderr
+    );
+    assert!(response(&output.stdout, 0)["result"]["serverInfo"].is_object());
 }
 
 #[test]
@@ -317,9 +336,17 @@ fn it_falls_back_to_the_mcp_roots_and_still_answers_initialize() {
     let project = indexed_project();
     let cwd = tempfile::tempdir().expect("cwd");
     let home = tempfile::tempdir().expect("home");
+    // Unix exercises a symlink. Windows exercises the direct subdirectory path.
+    let src = project.path().join("src");
+    #[cfg(unix)]
+    let src = {
+        let linked = cwd.path().join("linked-src");
+        std::os::unix::fs::symlink(src, &linked).expect("symlink the project subdirectory");
+        linked
+    };
     let output = run(
         server(cwd.path(), home.path()),
-        &session(&[&project.path().join("src")], &[search_fixture()]),
+        &session(&[&src], &[search_fixture()]),
     );
 
     // `assert_served_the_fixture` also checks the reply to the peeked

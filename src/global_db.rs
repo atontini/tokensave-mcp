@@ -691,12 +691,20 @@ impl GlobalDb {
 
     /// Returns all tracked project paths.
     pub async fn list_project_paths(&self) -> Vec<String> {
-        let Ok(mut rows) = self.conn.query("SELECT path FROM projects", ()).await else {
+        let log_read_error = |error: &libsql::Error| {
+            eprintln!("[tokensave] could not read the global project registry: {error}");
+        };
+        let Ok(mut rows) = self
+            .conn
+            .query("SELECT path FROM projects", ())
+            .await
+            .inspect_err(log_read_error)
+        else {
             return Vec::new();
         };
         let mut paths = Vec::new();
-        while let Ok(Some(row)) = rows.next().await {
-            if let Ok(path) = row.get::<String>(0) {
+        while let Ok(Some(row)) = rows.next().await.inspect_err(log_read_error) {
+            if let Ok(path) = row.get::<String>(0).inspect_err(log_read_error) {
                 paths.push(path);
             }
         }
