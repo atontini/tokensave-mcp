@@ -580,6 +580,12 @@ pub struct McpServer {
     /// The index gap the last automatic staleness check found, reported by
     /// `tokensave_status` and on each tool response (#1337).
     completeness: super::index_completeness::CompletenessState,
+    /// Directories the host allows the lifecycle tools to write, besides the
+    /// served project and the client's roots (see
+    /// [`Self::set_lifecycle_roots`]).
+    lifecycle_roots: std::sync::Mutex<Vec<PathBuf>>,
+    /// Serializes this server's lifecycle writes.
+    lifecycle_slot: super::lifecycle::Slot,
     /// Number of global-ledger persistence tasks spawned by this server.
     #[cfg(feature = "test-transport")]
     accounting_tasks_started: AtomicUsize,
@@ -952,6 +958,8 @@ impl McpServer {
             fs_watch: std::sync::Mutex::new(None),
             fs_watch_stats: Arc::new(super::fs_watch::WatchStats::default()),
             completeness: super::index_completeness::CompletenessState::default(),
+            lifecycle_roots: std::sync::Mutex::new(Vec::new()),
+            lifecycle_slot: super::lifecycle::new_slot(),
             #[cfg(feature = "test-transport")]
             accounting_tasks_started: AtomicUsize::new(0),
             #[cfg(feature = "test-transport")]
@@ -1203,6 +1211,16 @@ impl McpServer {
         unknown
     }
 
+    /// Allows the lifecycle tools (`tokensave_init`, `tokensave_sync`) to
+    /// write inside `roots`, in addition to the served project and the roots
+    /// the MCP client reports. Relative paths are ignored. `serve` passes
+    /// [`ServeHost::lifecycle_roots`](crate::serve::ServeHost::lifecycle_roots).
+    pub fn set_lifecycle_roots(&self, roots: Vec<PathBuf>) {
+        if let Ok(mut current) = self.lifecycle_roots.lock() {
+            *current = roots;
+        }
+    }
+
     /// The tool areas that the user turned off.
     fn disabled_areas(&self) -> std::collections::BTreeSet<String> {
         self.session_state.disabled_tool_areas()
@@ -1309,6 +1327,252 @@ impl McpServer {
                     .join(", ")
             )),
         }
+    }
+
+    /// The client's roots as local absolute paths, asked for now. Empty when
+    /// the client has no `roots` capability or does not answer.
+    async fn client_root_paths(&self) -> Vec<PathBuf> {
+        if !self.client_roots.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let Some(roots) = self.client_requests.roots().await else {
+            return Vec::new();
+        };
+        roots
+            .iter()
+            .filter_map(|uri| super::roots::root_uri_to_path(uri))
+            .filter(|path| path.is_absolute())
+            .collect()
+    }
+
+    /// Where a lifecycle write may go: the served project, `client_roots`
+    /// and the host's lifecycle roots.
+    fn lifecycle_authorization(&self, client_roots: &[PathBuf]) -> super::lifecycle::Authorization {
+        let host_roots = self
+            .lifecycle_roots
+            .lock()
+            .map(|roots| roots.clone())
+            .unwrap_or_default();
+        super::lifecycle::Authorization::new(
+            self.served_root()
+                .into_iter()
+                .chain(client_roots.iter().map(PathBuf::as_path))
+                .chain(host_roots.iter().map(PathBuf::as_path)),
+        )
+    }
+
+    /// The canonical root of the default project, if there is one.
+    fn canonical_served_root(&self) -> Option<PathBuf> {
+        self.served_root()
+            .map(|root| super::lifecycle::canonical_or_self(root.to_path_buf()))
+    }
+
+    /// Handles `tokensave_init`, `tokensave_sync` and `tokensave_gain`
+    /// (tokensave-dev/tokensave-mcp#40). They resolve their own target, so
+    /// they run before graph selection, the branch lease and the automatic
+    /// freshness work.
+    async fn handle_lifecycle(
+        &self,
+        id: Value,
+        tool_name: &str,
+        arguments: Value,
+    ) -> JsonRpcResponse {
+        use super::lifecycle as lc;
+        let invalid = |error: serde_json::Error| {
+            JsonRpcResponse::error(
+                id.clone(),
+                ErrorCode::InvalidParams,
+                format!("invalid {tool_name} arguments: {error}"),
+            )
+        };
+        let result = match tool_name {
+            lc::INIT_TOOL => match serde_json::from_value(arguments) {
+                Ok(options) => self.lifecycle_init(options).await,
+                Err(error) => return invalid(error),
+            },
+            lc::SYNC_TOOL => match serde_json::from_value(arguments) {
+                Ok(options) => self.lifecycle_sync(options).await,
+                Err(error) => return invalid(error),
+            },
+            _ => match serde_json::from_value(arguments) {
+                Ok(options) => self.lifecycle_gain(options).await,
+                Err(error) => return invalid(error),
+            },
+        };
+        JsonRpcResponse::success(
+            id,
+            result.unwrap_or_else(super::lifecycle::Failure::into_result),
+        )
+    }
+
+    async fn lifecycle_init(
+        &self,
+        options: super::lifecycle::InitOptions,
+    ) -> std::result::Result<Value, super::lifecycle::Failure> {
+        use super::lifecycle::{self as lc, InitTarget};
+        let client_roots = self.client_root_paths().await;
+        let target = if let Some(path) = &options.path {
+            lc::init_target(&lc::canonical_dir(path, "path")?, true)
+        } else if let Some(root) = self.canonical_served_root() {
+            InitTarget::Existing(root)
+        } else {
+            let candidates: Vec<InitTarget> = client_roots
+                .iter()
+                .filter_map(|root| dunce::canonicalize(root).ok())
+                .filter(|root| root.is_dir())
+                .map(|root| lc::init_target(&root, false))
+                .collect();
+            lc::single_target(
+                &candidates,
+                |target| target.root().display().to_string(),
+                lc::INIT_TOOL,
+            )?
+        };
+        let root = match target {
+            InitTarget::Existing(root) => {
+                return Ok(lc::success(json!({
+                    "status": "already_initialized",
+                    "project_root": root.to_string_lossy(),
+                    "action": "Call tokensave_sync to update the index, with force: true to \
+                               rebuild it.",
+                })));
+            }
+            InitTarget::Create(root) => root,
+        };
+        let authorization = self.lifecycle_authorization(&client_roots);
+        if !authorization.permits_init(&root) {
+            return Err(authorization.refusal(&root));
+        }
+        let mut summary = lc::run_init(
+            root.clone(),
+            &options,
+            self.global_db.clone(),
+            &self.lifecycle_slot,
+        )
+        .await?;
+        if let Some(object) = summary.as_object_mut() {
+            let next = if self.cg.is_none() {
+                format!(
+                    "Query it with graph_root: {}. Calls without graph_root use it when it \
+                     contains the client's roots.",
+                    root.display()
+                )
+            } else {
+                format!("Query it with graph_root: {}.", root.display())
+            };
+            object.insert("next".into(), json!(next));
+        }
+        Ok(lc::success(summary))
+    }
+
+    async fn lifecycle_sync(
+        &self,
+        options: super::lifecycle::SyncOptions,
+    ) -> std::result::Result<Value, super::lifecycle::Failure> {
+        use super::lifecycle::{self as lc, Failure};
+        let not_initialized = |dir: &std::path::Path| {
+            Failure::new(
+                "NOT_INITIALIZED",
+                format!("No TokenSave index owns '{}'.", dir.display()),
+                "Call tokensave_init for the project first.",
+            )
+        };
+        let client_roots = self.client_root_paths().await;
+        let project = if let Some(path) = &options.path {
+            let dir = lc::canonical_dir(path, "path")?;
+            super::roots::discover_project_for_root(&dir)
+                .map(lc::canonical_or_self)
+                .ok_or_else(|| not_initialized(&dir))?
+        } else if let Some(root) = self.canonical_served_root() {
+            root
+        } else {
+            let candidates: Vec<PathBuf> = client_roots
+                .iter()
+                .filter_map(|root| super::roots::discover_project_for_root(root))
+                .map(lc::canonical_or_self)
+                .collect();
+            if let (true, Some(root)) = (candidates.is_empty(), client_roots.first()) {
+                return Err(not_initialized(root));
+            }
+            lc::single_target(
+                &candidates,
+                |project| project.display().to_string(),
+                lc::SYNC_TOOL,
+            )?
+        };
+        let authorization = self.lifecycle_authorization(&client_roots);
+        if !authorization.permits_project(&project) {
+            return Err(authorization.refusal(&project));
+        }
+        let summary = lc::run_sync(
+            project.clone(),
+            &options,
+            self.global_db.clone(),
+            &self.lifecycle_slot,
+        )
+        .await?;
+        if self.canonical_served_root().as_deref() == Some(project.as_path()) {
+            // Accounting weighs results with the file token map; keep it in
+            // step with the files this sync added or removed.
+            self.refresh_file_token_map().await;
+        }
+        Ok(lc::success(summary))
+    }
+
+    async fn lifecycle_gain(
+        &self,
+        options: super::lifecycle::GainOptions,
+    ) -> std::result::Result<Value, super::lifecycle::Failure> {
+        use super::lifecycle::{self as lc, Failure};
+        let (range, group_by) = lc::gain_selection(&options)?;
+        let project = if options.all {
+            if options.path.is_some() {
+                return Err(Failure::new(
+                    "INVALID_ARGUMENT",
+                    "path and all: true were both given.",
+                    "Pass path for one project, or all: true for every project.",
+                ));
+            }
+            None
+        } else if let Some(path) = &options.path {
+            let dir = lc::canonical_dir(path, "path")?;
+            Some(super::roots::discover_project_for_root(&dir).map_or(dir, lc::canonical_or_self))
+        } else if let Some(root) = self.canonical_served_root() {
+            Some(root)
+        } else {
+            let candidates: Vec<PathBuf> = self
+                .client_root_paths()
+                .await
+                .iter()
+                .filter_map(|root| super::roots::discover_project_for_root(root))
+                .map(lc::canonical_or_self)
+                .collect();
+            Some(
+                lc::single_target(
+                    &candidates,
+                    |project| project.display().to_string(),
+                    lc::GAIN_TOOL,
+                )
+                .map_err(|failure| Failure {
+                    action: format!("{} Or pass all: true for every project.", failure.action),
+                    ..failure
+                })?,
+            )
+        };
+        let opened;
+        let db = if let Some(db) = self.global_db.as_deref() {
+            db
+        } else if let Some(db) = crate::global_db::GlobalDb::open().await {
+            opened = db;
+            &opened
+        } else {
+            return Err(Failure::new(
+                "LEDGER_UNAVAILABLE",
+                "The global savings ledger (~/.tokensave/global.db) could not be opened.",
+                "Check that the TokenSave home directory exists and is writable.",
+            ));
+        };
+        Ok(lc::run_gain(db, project.as_deref(), &range, &group_by).await)
     }
 
     async fn handle_verify(&self, id: Value, arguments: Value) -> JsonRpcResponse {
@@ -3084,6 +3348,12 @@ impl McpServer {
             } => {
                 instructions.push(' ');
                 instructions.push_str(&no_default_project_message(registered, client_roots));
+                if !disabled_areas.contains(super::lifecycle::AREA) {
+                    instructions.push_str(
+                        " To index a project without the CLI, call tokensave_init with its \
+                         absolute path, then query it with graph_root.",
+                    );
+                }
             }
         }
 
@@ -3124,7 +3394,21 @@ impl McpServer {
             .lock()
             .map(|areas| areas.clone())
             .unwrap_or_default();
-        let tools = get_listed_tool_definitions(self.toolset(), &revealed, &self.disabled_areas());
+        let disabled = self.disabled_areas();
+        let mut tools = get_listed_tool_definitions(self.toolset(), &revealed, &disabled);
+        // A session with no default project starts by creating one, so the
+        // tool that does it is listed before any area is revealed.
+        let init = super::lifecycle::INIT_TOOL;
+        if self.cg.is_none()
+            && !disabled.contains(super::lifecycle::AREA)
+            && !tools.iter().any(|definition| definition.name == init)
+        {
+            tools.extend(
+                get_tool_definitions()
+                    .into_iter()
+                    .filter(|definition| definition.name == init),
+            );
+        }
         // Marks the schema as actually delivered so `handle_tools_call` knows
         // it's fair to debit `schema_overhead_tokens` against this session —
         // see `schema_served`.
@@ -3603,6 +3887,9 @@ impl McpServer {
         // lease or running automatic freshness work.
         if tool_name == "tokensave_verify" {
             return self.handle_verify(id, arguments).await;
+        }
+        if super::lifecycle::TOOLS.contains(&tool_name) {
+            return Box::pin(self.handle_lifecycle(id, tool_name, arguments)).await;
         }
 
         let has_selector = arguments.as_object().is_some_and(|object| {
@@ -4742,7 +5029,9 @@ mod default_footprint_tests {
     /// once per session, so this is the fixed context cost of a default
     /// install. Raise it only with a reason stated in the pull request, and
     /// update the report.
-    const DEFAULT_FOOTPRINT_BYTES: usize = 20_856;
+    // +126 bytes for the `lifecycle` area in the core-toolset map and the
+    // `tokensave_more` enum (tokensave-dev/tokensave-mcp#40).
+    const DEFAULT_FOOTPRINT_BYTES: usize = 20_982;
 
     /// The default footprint: the core toolset with no area revealed, and the
     /// instructions with savings reporting off and no sibling projects. The
@@ -5161,3 +5450,7 @@ mod index_build_tests {
         server.shutdown().await;
     }
 }
+
+#[cfg(test)]
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests;

@@ -243,6 +243,9 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
         graph_scoped(def_node()),
         graph_scoped(def_status()),
         def_verify(),
+        def_init(),
+        def_sync(),
+        def_gain(),
         graph_scoped(def_files()),
         graph_scoped(def_dotnet()),
         def_affected(),
@@ -431,7 +434,8 @@ pub fn tool_capability(name: &str) -> Option<ToolCapability> {
         | "tokensave_type_hierarchy"
         | "tokensave_unsafe_patterns"
         | "tokensave_unused_imports"
-        | "tokensave_verify" => Some(ReadOnly),
+        | "tokensave_verify"
+        | "tokensave_gain" => Some(ReadOnly),
         "tokensave_ast_grep_rewrite"
         | "tokensave_create_file"
         | "tokensave_delete_symbol"
@@ -448,7 +452,9 @@ pub fn tool_capability(name: &str) -> Option<ToolCapability> {
         | "tokensave_run_affected_tests"
         | "tokensave_session_end"
         | "tokensave_session_start"
-        | "tokensave_str_replace" => Some(SideEffecting),
+        | "tokensave_str_replace"
+        | "tokensave_init"
+        | "tokensave_sync" => Some(SideEffecting),
         _ => None,
     }
 }
@@ -585,6 +591,11 @@ pub const TOOL_AREAS: &[(&str, &str, &[&str])] = &[
             "tokensave_record_code_area",
             "tokensave_knowledge",
         ],
+    ),
+    (
+        "lifecycle",
+        "project init, index sync, savings report",
+        &["tokensave_init", "tokensave_sync", "tokensave_gain"],
     ),
     (
         "navigate",
@@ -1071,6 +1082,94 @@ fn def_verify() -> ToolDefinition {
                 "project_root": {
                     "type": "string",
                     "description": "Absolute root of the served or registered project. Omit to use the default project or the project selected by MCP client roots."
+                }
+            },
+            "additionalProperties": false
+        }),
+    )
+}
+
+/// The `path` description shared by the lifecycle tools.
+const LIFECYCLE_PATH_DESCRIPTION: &str =
+    "Absolute project directory. Omit to use the default project or the MCP client's root.";
+
+fn def_init() -> ToolDefinition {
+    def(
+        "tokensave_init",
+        "Initialize Project Index",
+        "Create, index and register the TokenSave index of a project, without the CLI. \
+         Repeating it is safe: an initialized project is reported, not rebuilt. Writes only \
+         inside the served project, the client's roots or the host's allowed roots.",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": LIFECYCLE_PATH_DESCRIPTION },
+                "skip_folders": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Folders to leave out of this index run."
+                },
+                "allow_non_git": {
+                    "type": "boolean",
+                    "description": "Index a directory outside a git working tree (default: false). Ask the user first."
+                },
+                "git_exclude": {
+                    "type": "boolean",
+                    "description": "Add .tokensave/ to .git/info/exclude (default: true)."
+                }
+            },
+            "additionalProperties": false
+        }),
+    )
+}
+
+fn def_sync() -> ToolDefinition {
+    def(
+        "tokensave_sync",
+        "Sync Project Index",
+        "Update the index of an initialized project for its checked-out branch: incremental \
+         by default, a full rebuild with force. Returns file and graph statistics.",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": LIFECYCLE_PATH_DESCRIPTION },
+                "force": {
+                    "type": "boolean",
+                    "description": "Rebuild the whole index, like `tokensave sync --force` (default: false)."
+                },
+                "skip_folders": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Folders to leave out of this sync."
+                }
+            },
+            "additionalProperties": false
+        }),
+    )
+}
+
+fn def_gain() -> ToolDefinition {
+    def(
+        "tokensave_gain",
+        "Report Token Savings",
+        "Report the tokens TokenSave saved, from the savings ledger, like `tokensave gain`.",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": LIFECYCLE_PATH_DESCRIPTION },
+                "all": {
+                    "type": "boolean",
+                    "description": "Report every project (default: false)."
+                },
+                "range": {
+                    "type": "string",
+                    "enum": ["today", "7d", "30d", "month", "all"],
+                    "description": "Default: 30d."
+                },
+                "group_by": {
+                    "type": "string",
+                    "enum": ["total", "day", "tool"],
+                    "description": "Default: total."
                 }
             },
             "additionalProperties": false
@@ -3777,6 +3876,10 @@ mod tests {
             "tokensave_str_replace",
             // Diagnoses the on-disk checkout without opening the served graph.
             "tokensave_verify",
+            // Lifecycle tools resolve their own target before any graph.
+            "tokensave_init",
+            "tokensave_sync",
+            "tokensave_gain",
         ]
         .into_iter()
         .collect::<BTreeSet<_>>();

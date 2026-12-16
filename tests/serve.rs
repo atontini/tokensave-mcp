@@ -22,6 +22,8 @@ const CHILD_ENV: &str = "TOKENSAVE_MCP_TEST_SERVE_CHILD";
 const CHILD_PATH_ENV: &str = "TOKENSAVE_MCP_TEST_SERVE_PATH";
 /// Makes the child use [`ReportingHost`] instead of the default host.
 const CHILD_REPORTING_HOST_ENV: &str = "TOKENSAVE_MCP_TEST_SERVE_REPORTING_HOST";
+/// Makes the child use [`LifecycleHost`], allowing lifecycle writes here.
+const CHILD_LIFECYCLE_ROOT_ENV: &str = "TOKENSAVE_MCP_TEST_SERVE_LIFECYCLE_ROOT";
 /// Written to stderr by [`ReportingHost::on_project_opened`].
 const OPENED_MARKER: &str = "test host: project opened at";
 const NO_DEFAULT_PROJECT: &str = "serving with no default project";
@@ -40,6 +42,15 @@ impl ServeHost for ReportingHost {
     }
 }
 
+/// A standalone host that allows lifecycle writes in one directory.
+struct LifecycleHost(std::path::PathBuf);
+
+impl ServeHost for LifecycleHost {
+    fn lifecycle_roots(&self) -> Vec<std::path::PathBuf> {
+        vec![self.0.clone()]
+    }
+}
+
 /// The server process. A no-op unless a test started this binary as a child.
 #[test]
 fn serve_child() {
@@ -50,7 +61,11 @@ fn serve_child() {
         path: std::env::var(CHILD_PATH_ENV).ok(),
         ..ServeOptions::default()
     };
-    let host: &dyn ServeHost = if std::env::var_os(CHILD_REPORTING_HOST_ENV).is_some() {
+    let lifecycle = std::env::var_os(CHILD_LIFECYCLE_ROOT_ENV)
+        .map(|root| LifecycleHost(std::path::PathBuf::from(root)));
+    let host: &dyn ServeHost = if let Some(lifecycle) = &lifecycle {
+        lifecycle
+    } else if std::env::var_os(CHILD_REPORTING_HOST_ENV).is_some() {
         &ReportingHost
     } else {
         &DefaultServeHost
@@ -83,6 +98,7 @@ fn server(cwd: &Path, home: &Path) -> Command {
         .env_remove(serve::LEGACY_DISABLE_ENV)
         .env_remove(CHILD_PATH_ENV)
         .env_remove(CHILD_REPORTING_HOST_ENV)
+        .env_remove(CHILD_LIFECYCLE_ROOT_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -676,4 +692,85 @@ fn verify_diagnoses_unopenable_registered_indexes_and_rejects_other_roots() {
     assert_eq!(report["exit_code"], 2, "{corrupt}");
     assert_eq!(report["report"]["diagnostics"][0]["code"], "VERIFY_FAILED");
     assert_eq!(std::fs::read(db).expect("read corrupt index"), invalid);
+}
+
+/// tokensave-dev/tokensave-mcp#40: a standalone host with an empty registry
+/// and no `tokensave` binary initializes a repository through MCP, then
+/// queries it in the same session.
+#[test]
+fn a_standalone_host_initializes_and_queries_without_the_cli() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let repo = dunce::canonicalize(workspace.path())
+        .expect("canonical workspace")
+        .join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    std::fs::write(
+        repo.join("src").join("lib.rs"),
+        format!("pub fn {FIXTURE_SYMBOL}() -> u32 {{ 42 }}\n"),
+    )
+    .expect("write fixture");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let cwd = tempfile::tempdir().expect("cwd");
+    let home = tempfile::tempdir().expect("home");
+    let empty_path = tempfile::tempdir().expect("empty PATH");
+
+    let root = repo.to_string_lossy().into_owned();
+    let mut command = server(cwd.path(), home.path());
+    command
+        .env(CHILD_LIFECYCLE_ROOT_ENV, workspace.path())
+        // No `tokensave` (or any other) binary to fall back on.
+        .env("PATH", empty_path.path());
+    let input = session(
+        &[],
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "tokensave_init", "arguments": {"path": root}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "tokensave_search",
+                "arguments": {"query": FIXTURE_SYMBOL, "graph_root": root}}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "tokensave_init", "arguments": {"path": root}}}),
+        ],
+    );
+    let output = run(command, &input);
+
+    assert!(output.status.success(), "serve failed: {}", output.stderr);
+    assert!(
+        output.stderr.contains(NO_DEFAULT_PROJECT),
+        "{}",
+        output.stderr
+    );
+    let tools = response(&output.stdout, 1)["result"]["tools"].clone();
+    assert!(
+        tools
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "tokensave_init")),
+        "tools/list: {tools}"
+    );
+    let init = response(&output.stdout, 2);
+    assert_eq!(
+        init["result"]["structuredContent"]["status"], "initialized",
+        "{init}"
+    );
+    let search = response(&output.stdout, 3);
+    assert!(
+        search.to_string().contains(FIXTURE_SYMBOL),
+        "search did not find the fixture symbol: {search}"
+    );
+    let again = response(&output.stdout, 4);
+    assert_eq!(
+        again["result"]["structuredContent"]["status"], "already_initialized",
+        "{again}"
+    );
+    let db = tokensave_mcp::config::get_global_tokensave_dir(home.path()).join("global.db");
+    let registered = tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(tokensave_mcp::global_db::GlobalDb::read_project_paths(&db))
+        .unwrap_or_default();
+    assert_eq!(
+        registered,
+        vec![tokensave_mcp::global_db::normalize_project_key(&repo)],
+        "the new project is registered"
+    );
 }

@@ -45,8 +45,10 @@ std::process::exit(if result.is_ok() { 0 } else { 1 });
 ```
 
 `DefaultServeHost` serves existing indexes only and never initializes a
-repository. A host that does more (the CLI's `auto_init`) implements
-`serve::ServeHost`.
+repository on its own. A host that does more (the CLI's `auto_init`) implements
+`serve::ServeHost`. An agent can still create and update an index on request
+with the `tokensave_init` and `tokensave_sync` tools, inside the served project,
+the client's roots or the host's `ServeHost::lifecycle_roots`.
 
 ## Host services
 

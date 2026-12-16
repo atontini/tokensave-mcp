@@ -36,6 +36,7 @@ only what it supports.
 | `caveman_cooperation_enabled(project)` | `false` | Adds the Caveman paragraph to the `initialize` instructions. |
 | `record_tool_call(...)` | no-op | Feeds a live activity view (the CLI's `tokensave monitor`). |
 | `http_json(request)` | `None` | Bounded JSON HTTP request, used for OSV lookups. |
+| `estimate_usd_saved(tokens)` | `None` | US dollar estimate that `tokensave_gain` adds to its report. |
 
 `http_json` requests carry a method, URL, optional JSON body, timeout and
 `max_response_bytes`. The host must not follow redirects, must stop reading

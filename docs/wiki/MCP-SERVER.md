@@ -64,6 +64,7 @@ tool must be in it.
 | `edit` | Symbol and line edits, ast-grep rewrite, rename. |
 | `git` | Commit, PR, diff, blame, log, changelog, affected tests, tracked branches. |
 | `memory` | Session notes and recorded decisions. |
+| `lifecycle` | Project initialization, index sync and savings reporting. |
 | `navigate` | Every other tool. It is the catch-all, so a new tool is reachable without editing `TOOL_AREAS`. |
 
 The user setting `disabled_tool_areas` removes an area entirely: its tools are
@@ -102,6 +103,48 @@ health, graph consistency, and source modification times. An active sync
 produces a retry diagnostic. The server runs one verification worker at a
 time and returns a timeout diagnostic if the check takes more than 10 seconds.
 The worker releases its slot when the database check finishes.
+
+## Lifecycle tools
+
+`tokensave_init`, `tokensave_sync` and `tokensave_gain` (`lifecycle` area)
+let a host create, update and report on an index without the CLI. They call
+the tokensave-core engine and the global registry in process and never start a
+subprocess. The server handles them before graph selection, the branch lease
+and automatic freshness work, so `tokensave_init` runs on a server with no
+default project and an empty registry. That server also lists
+`tokensave_init` in `tools/list` and names it in the `initialize` instructions
+before any area is revealed.
+
+Each tool takes its own `path`, not `graph_root`: graph selectors stay
+read-only, and passing one is an invalid-params error. Without `path` a tool
+uses the default project, or else the single target that the client's roots
+(`roots/list`) name. Several targets give `AMBIGUOUS_TARGET`, none gives
+`NO_TARGET`.
+
+Writes are authorized against canonical paths. `tokensave_init` may create an
+index inside the served project, a client root or a directory from
+`ServeHost::lifecycle_roots`, or at the git working tree root that contains one
+of them. `tokensave_sync` may update a project that lies in one of those roots
+or that owns one. Anything else gives `UNAUTHORIZED_TARGET` and writes nothing.
+
+- `tokensave_init` reports an initialized project, or a directory inside one,
+  as `already_initialized` instead of rebuilding it or nesting an index. It
+  refuses a directory outside a git working tree (`NON_GIT_TARGET`) unless
+  `allow_non_git` is set, adds `.tokensave/` to `.git/info/exclude` unless
+  `git_exclude` is false, indexes, and registers the project.
+- `tokensave_sync` opens the index of the checked-out branch and syncs it
+  incrementally, or rebuilds it with `force` like `tokensave sync --force`.
+  It refreshes the server's file token map when it syncs the served project.
+- `tokensave_gain` reads the savings ledger like `tokensave gain`: `range`
+  (`today`, `7d`, `30d`, `month`, `all`; default `30d`), `group_by` (`total`,
+  `day`, `tool`) and `all` for every project. The US dollar figure comes from
+  `HostServices::estimate_usd_saved` and is left out without it.
+
+Results are JSON in `structuredContent` and in the text content. A failure is
+an `isError` result with `error.code`, `error.message` and `error.action`;
+`INDEX_BUSY` (another process holds the sync lock) and `LIFECYCLE_BUSY` (this
+server runs another init or sync) can be retried. The work runs in a detached
+task, so a client that stops waiting does not interrupt the database writes.
 
 ## Schema rules
 

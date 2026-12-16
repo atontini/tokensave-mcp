@@ -70,6 +70,7 @@ matches are ambiguous and resolve to no default project.
 |---|---|---|
 | `open_implicit(project_path)` | Opens an existing index only (`ensure_initialized`). | Initializes the repository when `auto_init` allows it. |
 | `on_project_opened(root)` | Does nothing. | Warns about an index whose scope looks wrong. |
+| `lifecycle_roots()` | None. | None. Directories where `tokensave_init` and `tokensave_sync` may write, besides the served project and the client's roots. |
 
 An `open_implicit` error of kind `TokenSaveError::SyncLock` stops `serve`. Any
 other error moves on to the next fallback.

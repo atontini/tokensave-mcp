@@ -111,6 +111,13 @@ pub trait HostServices: Send + Sync {
     fn http_json(&self, _request: HttpJsonRequest<'_>) -> Option<Result<Value, HttpJsonError>> {
         None
     }
+
+    /// Estimates the US dollars that `saved_tokens` input tokens are worth,
+    /// for `tokensave_gain`. `None` leaves the estimate out: pricing data is
+    /// the host's, and may need the network to stay current.
+    fn estimate_usd_saved(&self, _saved_tokens: u64) -> Option<f64> {
+        None
+    }
 }
 
 /// The services of a host that installed none: offline, no integrations.
@@ -153,5 +160,6 @@ mod tests {
             max_response_bytes: 1,
         };
         assert!(services.http_json(request).is_none());
+        assert!(services.estimate_usd_saved(1_000).is_none());
     }
 }
