@@ -2463,7 +2463,7 @@ dependencies = [
 
 [[package]]
 name = "tokensave-mcp"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "dekobon-tree-sitter-groovy",
  "dunce",
