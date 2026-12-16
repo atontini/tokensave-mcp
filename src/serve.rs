@@ -83,6 +83,15 @@ pub trait ServeHost: Send + Sync {
     /// Called once a project is open, before the server starts. The CLI warns
     /// here about an index whose scope looks wrong. The default does nothing.
     fn on_project_opened(&self, _project_root: &Path) {}
+
+    /// Directories where the lifecycle tools (`tokensave_init`,
+    /// `tokensave_sync`) may write, besides the served project and the MCP
+    /// client's roots. A host that manages its own workspace, such as a
+    /// standalone integration with no `roots` capability, names it here. The
+    /// default allows none.
+    fn lifecycle_roots(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
 }
 
 /// The [`ServeHost`] defaults: serve existing indexes, never create one.
@@ -193,7 +202,8 @@ pub async fn run(options: ServeOptions, host: &dyn ServeHost) -> Result<()> {
         // `graph_root`.
         eprintln!(
             "{LOG_PREFIX} no TokenSave index found at '{}'; serving with no default project \
-             — run `tokensave init` in the intended checkout or pass graph_root explicitly",
+             — run `tokensave init` or call tokensave_init in the intended checkout, or pass \
+             graph_root explicitly",
             project_path.display()
         );
         let registered = match registered {
@@ -210,6 +220,7 @@ pub async fn run(options: ServeOptions, host: &dyn ServeHost) -> Result<()> {
         watch_for_orphaning();
         let server = McpServer::new_without_project(registered).await;
         apply_disabled_tool_areas(&server);
+        server.set_lifecycle_roots(host.lifecycle_roots());
         let served = Box::pin(run_mcp_server(
             &server,
             &options,
@@ -265,6 +276,7 @@ pub async fn run(options: ServeOptions, host: &dyn ServeHost) -> Result<()> {
         McpServer::new(cg, scope_prefix).await
     };
     apply_disabled_tool_areas(&server);
+    server.set_lifecycle_roots(host.lifecycle_roots());
     // Opt-in filesystem watcher (#937): off unless the user configuration or
     // the option turns it on, beside the on-demand staleness check.
     let user_config = crate::user_config::UserConfig::load();
