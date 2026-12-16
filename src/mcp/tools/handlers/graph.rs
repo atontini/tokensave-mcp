@@ -1784,8 +1784,15 @@ pub(super) async fn handle_callees(
     let limit = symbol_target::result_limit(&args, Some(symbol_target::RESULT_LIMIT_DEFAULT))
         .unwrap_or(symbol_target::RESULT_LIMIT_DEFAULT);
 
-    let target =
-        symbol_target::resolve_target(cg, &args, scope_prefix, KindRanking::Definition).await?;
+    let path_include = parse_string_array(&args, "path_include");
+    let target = symbol_target::resolve_target_with_path_include(
+        cg,
+        &args,
+        scope_prefix,
+        KindRanking::Definition,
+        &path_include,
+    )
+    .await?;
     let (output, touched_files) = match target {
         Target::NodeId(node_id) => {
             let _target = require_existing_node(cg, &node_id, session).await?;
@@ -3492,6 +3499,140 @@ mod type_callees_tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[tokio::test]
+    async fn callees_path_include_selects_callers_and_keeps_cross_file_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (dir, file, class) in [
+            (
+                "left",
+                "Alpha.java",
+                "class Alpha { void makeNext(Shared target) { target.crossFile(); } }",
+            ),
+            ("right", "Beta.java", "class Beta { void makeNext() {} }"),
+            (
+                "shared",
+                "Shared.java",
+                "class Shared { void crossFile() {} }",
+            ),
+        ] {
+            let dir = tmp.path().join(dir);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join(file), format!("package fixture;\n{class}\n")).unwrap();
+        }
+        let cg = TokenSave::init(tmp.path()).await.unwrap();
+        cg.index_all().await.unwrap();
+
+        let args = json!({ "symbol": "makeNext", "max_depth": 1 });
+        let unfiltered = callees(&cg, args.clone()).await;
+        assert_eq!(unfiltered["match_count"], 2, "{unfiltered:#}");
+        let matches = unfiltered["matches"].as_array().unwrap();
+        let alpha = matches
+            .iter()
+            .find(|group| group["qualified_name"] == "Alpha::makeNext")
+            .unwrap();
+        let beta = matches
+            .iter()
+            .find(|group| group["qualified_name"] == "Beta::makeNext")
+            .unwrap();
+        assert_eq!(alpha["file"], "left/Alpha.java");
+        assert_eq!(names(&alpha["callees"]), ["crossFile"]);
+        assert_eq!(alpha["callees"][0]["file"], "shared/Shared.java");
+        assert_eq!(alpha["callees"][0]["edge_kind"], "calls");
+        assert_eq!(beta["file"], "right/Beta.java");
+        assert_eq!(beta["callees"], json!([]));
+
+        for (path, expected) in [
+            ("left/", json!([alpha])),
+            ("right/", json!([beta])),
+            ("shared/", json!([])),
+            ("missing/", json!([])),
+        ] {
+            let mut filtered_args = args.clone();
+            filtered_args["path_include"] = json!([path]);
+            filtered_args["max_matches"] = json!(1);
+            let filtered = callees(&cg, filtered_args).await;
+            assert_eq!(
+                filtered["match_count"],
+                expected.as_array().unwrap().len(),
+                "path_include {path}: {filtered:#}",
+            );
+            assert_eq!(filtered["matches"], expected);
+        }
+
+        let exact = callees(
+            &cg,
+            json!({ "node_id": alpha["node_id"], "max_depth": 1, "path_include": ["right/"] }),
+        )
+        .await;
+        assert_eq!(exact, alpha["callees"]);
+
+        let definition = crate::mcp::tools::get_tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name == "tokensave_callees")
+            .unwrap();
+        let schema = &definition.input_schema["properties"]["path_include"];
+        assert_eq!(schema["type"], "array");
+        assert_eq!(schema["items"]["type"], "string");
+    }
+
+    #[tokio::test]
+    async fn callees_path_include_finds_callers_beyond_the_unfiltered_lookup_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        for index in 0..67 {
+            let dir = format!("p{index:02}");
+            let class = format!("Caller{index:02}");
+            let file = format!("{class}.java");
+            let folder = tmp.path().join(&dir);
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(
+                folder.join(&file),
+                format!(
+                    "package fixture; class {class} {{ static class Worker {{ void makeNext() {{}} }} }}\n"
+                ),
+            )
+            .unwrap();
+            files.push((
+                format!("{dir}/{file}"),
+                format!("{class}::Worker::makeNext"),
+            ));
+        }
+        let cg = TokenSave::init(tmp.path()).await.unwrap();
+        cg.index_all().await.unwrap();
+
+        let args = json!({ "symbol": "makeNext", "max_depth": 1 });
+        let unfiltered = callees(&cg, args.clone()).await;
+        assert_eq!(unfiltered["match_count"], 50, "{unfiltered:#}");
+        for include in [json!([]), json!([""])] {
+            let mut empty_filter = args.clone();
+            empty_filter["path_include"] = include;
+            assert_eq!(callees(&cg, empty_filter).await, unfiltered);
+        }
+
+        let mut broad_filter = args.clone();
+        broad_filter["path_include"] = json!([".java"]);
+        assert_eq!(callees(&cg, broad_filter).await["match_count"], 50);
+
+        for symbol in ["makeNext", "worker::makenext", "Worker.makeNext"] {
+            for (file, caller) in &files {
+                let filtered = callees(
+                    &cg,
+                    json!({ "symbol": symbol, "max_depth": 1, "path_include": [file] }),
+                )
+                .await;
+                assert_eq!(
+                    filtered["match_count"], 1,
+                    "{symbol} in {file}: {filtered:#}"
+                );
+                assert_eq!(filtered["matches"][0]["file"].as_str(), Some(file.as_str()));
+                assert_eq!(
+                    filtered["matches"][0]["qualified_name"].as_str(),
+                    Some(caller.as_str())
+                );
+            }
+        }
     }
 
     #[tokio::test]
