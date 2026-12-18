@@ -90,4 +90,4 @@ your fork, never to a branch in a `tokensave-dev` repository.
 
 A user-visible change or a release also needs a blog issue on
 [tokensave.dev](https://github.com/tokensave-dev/tokensave-dev.github.io);
-see [AGENTS.md](../../AGENTS.md#announcing-changes).
+see the [announcement policy](../agent-guidance/releases.md#announcing-changes).
