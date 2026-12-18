@@ -1,6 +1,6 @@
-# TokenSave mcp — documentation guidance
+# Documentation
 
-Read with [AGENTS.md](AGENTS.md). All rules below remain mandatory within their scope.
+Read with the [repository guidance](../../AGENTS.md). Apply every section relevant to the task. Paths shown in code and commands are relative to the repository root.
 
 ## Developer wiki
 
@@ -17,4 +17,3 @@ edit the wiki directly.
   `docs/wiki/README.md`. Run `python3 scripts/wiki/sync_wiki.py check` before
   pushing.
 - User documentation stays in the CLI guide; link to it instead of copying it.
-
