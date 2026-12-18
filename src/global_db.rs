@@ -990,6 +990,15 @@ impl GlobalDb {
     /// because agent traffic is dominated by the cached context resent each
     /// turn — priced, but previously uncounted.
     pub async fn cost_by_model_since(&self, since: u64) -> Vec<(String, f64, u64)> {
+        self.cost_by_model_between(since, i64::MAX as u64).await
+    }
+
+    /// Cost grouped by model between two inclusive Unix timestamps, in seconds.
+    pub async fn cost_by_model_between(&self, start: u64, end: u64) -> Vec<(String, f64, u64)> {
+        let Ok(start) = i64::try_from(start) else {
+            return Vec::new();
+        };
+        let end = i64::try_from(end).unwrap_or(i64::MAX);
         let Ok(mut rows) = self
             .conn
             .query(
@@ -1000,9 +1009,9 @@ impl GlobalDb {
                 // accounting::is_credits_only (the inverse set).
                 "SELECT model, SUM(cost_usd),
                         SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens)
-                 FROM turns WHERE timestamp >= ?1 AND agent IN ('claude', 'codex')
+                 FROM turns WHERE timestamp BETWEEN ?1 AND ?2 AND agent IN ('claude', 'codex')
                  GROUP BY model ORDER BY SUM(cost_usd) DESC",
-                params![since as i64],
+                params![start, end],
             )
             .await
         else {
@@ -1082,6 +1091,15 @@ impl GlobalDb {
     ///
     /// Credits aggregate to `None` if any row in the group has a NULL credit value.
     pub async fn cost_by_agent_since(&self, since: u64) -> Vec<AgentCostSummary> {
+        self.cost_by_agent_between(since, i64::MAX as u64).await
+    }
+
+    /// Cost grouped by agent between two inclusive Unix timestamps, in seconds.
+    pub async fn cost_by_agent_between(&self, start: u64, end: u64) -> Vec<AgentCostSummary> {
+        let Ok(start) = i64::try_from(start) else {
+            return Vec::new();
+        };
+        let end = i64::try_from(end).unwrap_or(i64::MAX);
         let Ok(mut rows) = self
             .conn
             .query(
@@ -1093,9 +1111,9 @@ impl GlobalDb {
                         COALESCE(SUM(cache_read_tokens), 0),
                         CASE WHEN COUNT(credits) = COUNT(*) THEN SUM(credits) ELSE NULL END,
                         COUNT(*)
-                 FROM turns WHERE timestamp >= ?1
+                 FROM turns WHERE timestamp BETWEEN ?1 AND ?2
                  GROUP BY agent ORDER BY agent",
-                params![since as i64],
+                params![start, end],
             )
             .await
         else {
@@ -1169,6 +1187,48 @@ impl GlobalDb {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn grouped_cost_respects_inclusive_timestamp_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = GlobalDb::open_at(&dir.path().join("global.db"))
+            .await
+            .unwrap();
+        for (timestamp, model, cost_usd) in [
+            (99, "outside", 9.0),
+            (100, "inside", 1.0),
+            (200, "inside", 2.0),
+            (201, "outside", 9.0),
+        ] {
+            let turn = crate::types::CostTurn {
+                message_id: timestamp.to_string(),
+                timestamp,
+                model: model.to_owned(),
+                cost_usd,
+                agent: "claude".to_owned(),
+                project_hash: String::new(),
+                session_id: String::new(),
+                input_tokens: 1,
+                output_tokens: 0,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+                category: String::new(),
+                tool_names: String::new(),
+                credits: None,
+            };
+            assert!(db.insert_turn(&turn).await);
+        }
+        let agents = db.cost_by_agent_between(100, 200).await;
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].cost_usd, 3.0);
+        assert_eq!(agents[0].turns, 2);
+        assert_eq!(
+            db.cost_by_model_between(100, 200).await,
+            [("inside".to_owned(), 3.0, 2)]
+        );
+        assert_eq!(db.cost_by_agent_since(100).await[0].cost_usd, 12.0);
+        assert_eq!(db.cost_by_model_since(100).await.len(), 2);
+    }
 
     #[tokio::test]
     async fn open_waits_for_exclusive_database_lock() {
