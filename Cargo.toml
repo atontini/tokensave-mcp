@@ -23,16 +23,16 @@ name = "tokensave_mcp"
 [dependencies]
 # Language features are selected by the final binary (the CLI or a plugin),
 # which forwards them to tokensave-core.
-tokensave-core = { version = "=0.1.9", default-features = false }
+tokensave-core = { version = "=0.1.10", default-features = false }
 # Only the local-file engine (`core`); see the CLI manifest for #960.
 libsql = { version = "0.10.0", default-features = false, features = ["core"] }
 tree-sitter = "0.26"
-dekobon-tree-sitter-groovy = "0.2"
+dekobon-tree-sitter-groovy = "0.9"
 serde = { version = "1", features = ["derive"] }
 # 1.0.157 fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 toml = "1"
-yaml-rust2 = "0.10"
+yaml-rust2 = "0.13"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 sha2 = "0.11"
@@ -43,7 +43,7 @@ gix = { version = "0.91", default-features = false, features = ["revision", "blo
 tempfile = "3"
 dunce = "1"
 # Opt-in filesystem watcher for `serve` (#937).
-notify = "8"
+notify = "9"
 
 [target.'cfg(target_os = "freebsd")'.dependencies]
 kqueue = "1.2"
