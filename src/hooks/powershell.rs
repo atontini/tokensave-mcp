@@ -230,9 +230,8 @@ fn find_search(source: &str) -> Result<Search<'_>, Skip> {
     let tree = parser.parse(source, None).ok_or(Skip::ParseError)?;
     let root = tree.root_node();
     if root.has_error() {
-        // The bundled grammar does not parse every valid command, for
-        // example unquoted comma-separated paths. Advice needs a faithful
-        // reading of the arguments, so these commands stay native.
+        // Advice requires a faithful reading of the arguments. Commands with
+        // parse errors stay native.
         return Err(Skip::ParseError);
     }
     let statements = root
@@ -538,16 +537,16 @@ mod tests {
     }
 
     #[test]
-    fn issue_command_and_unparsed_arrays_stay_native_with_a_reason() {
-        // #1289: the bundled grammar cannot parse unquoted comma-separated
-        // paths, so these searches keep their native semantics.
+    fn unquoted_path_arrays_stay_native_when_split_into_arguments() {
+        // #1289: the grammar splits these unquoted paths into separate
+        // arguments. Keep the search native instead of advising on one path.
         for command in [
             r#"Select-String -Path src\*.rs, src\**\*.rs -Pattern "authenticode|signed|signing""#,
             r"Select-String -Path src\a.rs,src\b.rs -Pattern Widget",
         ] {
             assert_eq!(
                 find_search(command).err(),
-                Some(Skip::ParseError),
+                Some(Skip::ExtraArgument),
                 "{command}"
             );
         }
