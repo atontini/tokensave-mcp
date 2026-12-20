@@ -1298,15 +1298,11 @@ fn def_callees() -> ToolDefinition {
          specified depth. When a callee resolves to a trait method, the \
          concrete impl methods reachable through that trait are also \
          returned, tagged with `dispatch_via_trait: true` and a `dispatch_from` \
-         pointing at the trait method. Pass `resolve_dispatch: false` to \
-         disable this behaviour and get only direct call edges. For a type \
+         pointing at the trait method. Set `resolve_dispatch: false` to skip \
+         trait dispatch. For a type \
          (class, struct, trait; partials and Rust impls included) the \
          callees are its members' calls: `via` names direct callers, \
-         `reached_via` deeper ones. \
-         Pass `node_id`, \
-         or `symbol` to name the target directly: each match is answered in its \
-         own group (`symbol`, `match_count`, `matches[]` with the callees under \
-         `callees`), up to `max_matches`.",
+         `reached_via` deeper ones. Symbol matches are grouped in `matches`.",
         json!({
             "type": "object",
             "properties": {
@@ -1317,6 +1313,11 @@ fn def_callees() -> ToolDefinition {
                 "symbol": {
                     "type": "string",
                     "description": "Symbol name to find callees for instead of node_id (e.g. 'RefreshAsync'). Resolved as tokensave_body resolves it: 'Coordinator.RefreshAsync', 'Coordinator::RefreshAsync' and 'App.Coordinator.RefreshAsync' all work (trailing segments are matched), and a function or type outranks a same-named field or import. Overloads are answered together."
+                },
+                "path_include": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "With `symbol`, match any substring in the caller's path. Callees can be in any file."
                 },
                 "max_matches": {
                     "type": "number",

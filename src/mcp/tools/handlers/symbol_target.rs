@@ -29,6 +29,10 @@ const SEARCH_RANK_WINDOW: usize = 100;
 /// Search hits listed when a `symbol` matches nothing by name.
 const SUGGESTION_COUNT: usize = 5;
 
+// Core's qualified-name fallback and bare-name lookup limits, respectively.
+const QUALIFIED_NAME_FALLBACK_LIMIT: usize = 50;
+const BARE_NAME_LOOKUP_LIMIT: usize = 200;
+
 /// Resolves `symbol` to nodes: the literal qualified-name / name lookup
 /// first, then a member-path match that treats `.` and `::` alike, so
 /// `Type.Member`, `Ns.Type.Member` and `Type::Member` all work regardless of
@@ -47,6 +51,74 @@ pub(super) async fn resolve_symbol_nodes(cg: &TokenSave, symbol: &str) -> Result
         .into_iter()
         .filter(|n| member_path_segments(&n.qualified_name).ends_with(&wanted))
         .collect())
+}
+
+async fn resolve_symbol_nodes_in_paths(
+    cg: &TokenSave,
+    symbol: &str,
+    scope_prefix: Option<&str>,
+    path_include: &[String],
+) -> Result<Vec<Node>> {
+    let filter_nodes = |nodes| {
+        let nodes = super::filter_by_scope(nodes, scope_prefix, |n: &Node| &n.file_path);
+        super::filter_by_path_lists(nodes, path_include, &[], |n| &n.file_path)
+    };
+    let literal = cg.get_nodes_by_qualified_name(symbol).await?;
+    let exact = literal.first().is_some_and(|n| n.qualified_name == symbol);
+    if exact || (!literal.is_empty() && literal.len() < QUALIFIED_NAME_FALLBACK_LIMIT) {
+        return Ok(filter_nodes(literal));
+    }
+
+    let wanted = member_path_segments(symbol);
+    let member_name = wanted.last().filter(|_| wanted.len() >= 2);
+    let suffix = symbol.contains("::").then(|| format!("::{symbol}"));
+    let matches_symbol = |node: &Node| {
+        if literal.is_empty() {
+            member_name.is_some_and(|name| node.name == *name)
+                && member_path_segments(&node.qualified_name).ends_with(&wanted)
+        } else if let Some(suffix) = &suffix {
+            let name = node.qualified_name.as_bytes();
+            name[name.len().saturating_sub(suffix.len())..].eq_ignore_ascii_case(suffix.as_bytes())
+        } else {
+            node.name == symbol
+        }
+    };
+    let limit = if literal.is_empty() {
+        let Some(name) = member_name else {
+            return Ok(literal);
+        };
+        let nodes = cg.get_nodes_by_name(name).await?;
+        if nodes.len() < BARE_NAME_LOOKUP_LIMIT {
+            return Ok(filter_nodes(nodes)
+                .into_iter()
+                .filter(matches_symbol)
+                .collect());
+        }
+        BARE_NAME_LOOKUP_LIMIT
+    } else {
+        QUALIFIED_NAME_FALLBACK_LIMIT
+    };
+
+    // A capped global lookup may omit the requested file. Look in the selected
+    // files before taking the first matches, using Core's indexed file lookup.
+    let files = super::filter_by_scope(cg.get_all_files().await?, scope_prefix, |f| &f.path);
+    let mut files = super::filter_by_path_lists(files, path_include, &[], |f| &f.path);
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let mut nodes = Vec::new();
+    for file in files {
+        let remaining = limit - nodes.len();
+        nodes.extend(
+            cg.get_nodes_by_file(&file.path)
+                .await?
+                .into_iter()
+                .filter(matches_symbol)
+                .take(remaining),
+        );
+        if nodes.len() == limit {
+            break;
+        }
+    }
+    Ok(nodes)
 }
 
 /// Splits a qualified name on both `::` and `.` into non-empty segments.
@@ -266,6 +338,17 @@ pub(super) async fn resolve_target(
     scope_prefix: Option<&str>,
     ranking: KindRanking,
 ) -> Result<Target> {
+    resolve_target_with_path_include(cg, args, scope_prefix, ranking, &[]).await
+}
+
+/// Applies path includes to symbol matches before grouping and ranking.
+pub(super) async fn resolve_target_with_path_include(
+    cg: &TokenSave,
+    args: &Value,
+    scope_prefix: Option<&str>,
+    ranking: KindRanking,
+    path_include: &[String],
+) -> Result<Target> {
     let id = ["node_id", "id"]
         .iter()
         .find_map(|key| args.get(*key).and_then(|v| v.as_str()))
@@ -290,10 +373,13 @@ pub(super) async fn resolve_target(
                     .clamp(1, MAX_MATCHES_MAX)
             });
 
-    let mut nodes =
+    let mut nodes = if path_include.is_empty() || path_include.iter().any(String::is_empty) {
         super::filter_by_scope(resolve_symbol_nodes(cg, symbol).await?, scope_prefix, |n| {
             &n.file_path
-        });
+        })
+    } else {
+        resolve_symbol_nodes_in_paths(cg, symbol, scope_prefix, path_include).await?
+    };
     let mut seen: HashSet<String> = HashSet::new();
     nodes.retain(|n| seen.insert(n.id.clone()));
 
@@ -304,11 +390,13 @@ pub(super) async fn resolve_target(
             return Ok(Target::NodeId(node.id));
         }
         let hits = cg.search(symbol, SUGGESTION_COUNT).await?;
-        let suggestions = super::filter_by_scope(hits, scope_prefix, |r| &r.node.file_path)
-            .into_iter()
-            .map(|r| r.node)
-            .take(SUGGESTION_COUNT)
-            .collect();
+        let hits = super::filter_by_scope(hits, scope_prefix, |r| &r.node.file_path);
+        let suggestions =
+            super::filter_by_path_lists(hits, path_include, &[], |r| &r.node.file_path)
+                .into_iter()
+                .map(|r| r.node)
+                .take(SUGGESTION_COUNT)
+                .collect();
         return Ok(Target::Symbol(SymbolMatches {
             symbol: symbol.to_string(),
             answered: Vec::new(),

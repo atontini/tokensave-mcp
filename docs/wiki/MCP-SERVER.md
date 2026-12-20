@@ -82,6 +82,10 @@ already named are collapsed, and the response says which. Whole-graph
 analyses reject an array, because the union of two graphs is not a bigger
 answer. `graph_branch` selects a tracked branch within `graph_root`.
 
+For `tokensave_callees`, `path_include` filters caller paths by substring
+before capping `symbol` matches. Callees can be in any file. An explicit
+`node_id` selects the caller directly.
+
 ## Index verification
 
 Discover `tokensave_verify` through the `analysis` area of `tokensave_more` or
