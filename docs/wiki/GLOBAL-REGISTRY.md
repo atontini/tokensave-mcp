@@ -22,7 +22,9 @@ machine.
   `sum_savings`, `savings_history` and `savings_by_tool` back the CLI's
   reports.
 - **Cost.** `insert_turn` and the per-agent `upsert_*_turn` functions store
-  turns; the `*_since` queries aggregate them.
+  turns. Hosts can use `usage_history` for bounded UTC buckets, provider and
+  model totals, and recorded savings-ledger calls by tool. The report keeps
+  estimated costs and provider-reported costs in separate fields.
 
 Project keys go through `normalize_project_key`, so every spelling of one
 directory shares a row: relative forms and trailing separators are resolved,

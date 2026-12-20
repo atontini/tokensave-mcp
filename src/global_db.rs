@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 
 use libsql::{params, Builder, Connection, Database as LibsqlDatabase};
 
+mod history;
+pub use history::{ModelUsage, ProviderUsage, UsageBucket, UsageHistory, UsageRange, UsageTotals};
+
 /// Total savings + call count for a project (or all projects when `project` is None).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SavingsTotal {
