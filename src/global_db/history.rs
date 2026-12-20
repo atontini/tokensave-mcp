@@ -266,11 +266,12 @@ mod tests {
     use crate::types::CostTurn;
 
     #[tokio::test]
-    async fn history_separates_cost_sources_and_preserves_utc_gaps() {
-        let temp = tempfile::tempdir().unwrap();
+    async fn history_separates_cost_sources_and_preserves_utc_gaps(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
         let db = GlobalDb::open_at(&temp.path().join("global.db"))
             .await
-            .unwrap();
+            .ok_or_else(|| std::io::Error::other("open test ledger"))?;
         let midnight = 40 * DAY;
         let now = midnight + 2 * HOUR;
         for (timestamp, agent, model, cost) in [
@@ -308,7 +309,7 @@ mod tests {
         db.record_savings("fixture", "future", 99, 0, (now + 1) as i64)
             .await;
 
-        let result = db.usage_history(UsageRange::Today, now, 1).await.unwrap();
+        let result = db.usage_history(UsageRange::Today, now, 1).await?;
         assert_eq!(result.buckets.len(), 3);
         assert_eq!(result.start_unix_seconds, midnight);
         assert_eq!(result.end_unix_seconds_exclusive, now + 1);
@@ -327,24 +328,25 @@ mod tests {
         assert_eq!(result.tools[0].calls, 2);
         assert_eq!(result.tools[0].saved_tokens, 10);
 
-        let week = db.usage_history(UsageRange::Week, now, 20).await.unwrap();
+        let week = db.usage_history(UsageRange::Week, now, 20).await?;
         assert_eq!(week.buckets.len(), 7);
         assert_eq!(week.buckets[5].usage.estimated_cost_usd, Some(4.0));
         assert_eq!(week.buckets[6].usage.estimated_cost_usd, Some(1.0));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn lifetime_is_bounded_and_includes_old_savings_without_turns() {
-        let temp = tempfile::tempdir().unwrap();
+    async fn lifetime_is_bounded_and_includes_old_savings_without_turns(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
         let db = GlobalDb::open_at(&temp.path().join("global.db"))
             .await
-            .unwrap();
+            .ok_or_else(|| std::io::Error::other("open test ledger"))?;
         db.record_savings("fixture", "read", 100, 10, DAY as i64)
             .await;
         let history = db
             .usage_history(UsageRange::Lifetime, 400 * DAY, 10)
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(history.start_unix_seconds, DAY);
         assert!(history.buckets.len() <= MAX_BUCKETS as usize);
         assert_eq!(history.tools[0].saved_tokens, 90);
@@ -352,5 +354,6 @@ mod tests {
             .buckets
             .iter()
             .all(|bucket| bucket.usage.recorded_tokens.is_none()));
+        Ok(())
     }
 }
