@@ -48,6 +48,31 @@ pub struct AgentCostSummary {
     pub turns: u64,
 }
 
+/// A registry deletion that stopped part-way, returned by
+/// [`GlobalDb::try_delete_projects`].
+#[derive(Debug)]
+pub struct DeleteProjectsError {
+    /// Rows deleted before the failed statement.
+    pub deleted: usize,
+    pub source: libsql::Error,
+}
+
+impl std::fmt::Display for DeleteProjectsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "could not delete project registrations ({} deleted before the failure): {}",
+            self.deleted, self.source
+        )
+    }
+}
+
+impl std::error::Error for DeleteProjectsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// User-level database tracking all `TokenSave` projects.
 pub struct GlobalDb {
     conn: Connection,
@@ -564,8 +589,20 @@ impl GlobalDb {
         }
     }
 
-    /// Group ledger entries by UTC calendar day. Newest-first.
+    /// Group ledger entries by UTC calendar day. Newest-first. Returns an empty
+    /// list on any DB error; use [`Self::try_savings_history`] to tell the two apart.
     pub async fn savings_history(&self, project: Option<&str>, since: i64) -> Vec<SavingsDay> {
+        self.try_savings_history(project, since)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Like [`Self::savings_history`], but reports a ledger that cannot be read.
+    pub async fn try_savings_history(
+        &self,
+        project: Option<&str>,
+        since: i64,
+    ) -> libsql::Result<Vec<SavingsDay>> {
         let sql_with_project =
             "SELECT (ts/86400)*86400 AS day, \
                     COALESCE(SUM(CASE WHEN before_tokens > after_tokens THEN before_tokens - after_tokens ELSE 0 END), 0), \
@@ -579,27 +616,36 @@ impl GlobalDb {
              FROM savings_ledger WHERE ts >= ?1 \
              GROUP BY day ORDER BY day DESC";
 
-        let rows = match project.map(normalize_project_key) {
-            Some(p) => self.conn.query(sql_with_project, params![p, since]).await,
-            None => self.conn.query(sql_all, params![since]).await,
-        };
-        let Ok(mut rows) = rows else {
-            return Vec::new();
+        let mut rows = match project.map(normalize_project_key) {
+            Some(p) => self.conn.query(sql_with_project, params![p, since]).await?,
+            None => self.conn.query(sql_all, params![since]).await?,
         };
         let mut out = Vec::new();
-        while let Ok(Some(row)) = rows.next().await {
+        while let Some(row) = rows.next().await? {
             out.push(SavingsDay {
-                day: row.get::<i64>(0).unwrap_or(0),
-                saved_tokens: row.get::<i64>(1).unwrap_or(0).max(0) as u64,
-                calls: row.get::<i64>(2).unwrap_or(0).max(0) as u64,
+                day: row.get::<i64>(0)?,
+                saved_tokens: row.get::<i64>(1)?.max(0) as u64,
+                calls: row.get::<i64>(2)?.max(0) as u64,
             });
         }
-        out
+        Ok(out)
     }
 
     /// Group ledger entries by tool name (#918). Most-called first, ties by
-    /// name. Returns an empty list on any DB error.
+    /// name. Returns an empty list on any DB error; use
+    /// [`Self::try_savings_by_tool`] to tell the two apart.
     pub async fn savings_by_tool(&self, project: Option<&str>, since: i64) -> Vec<SavingsTool> {
+        self.try_savings_by_tool(project, since)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Like [`Self::savings_by_tool`], but reports a ledger that cannot be read.
+    pub async fn try_savings_by_tool(
+        &self,
+        project: Option<&str>,
+        since: i64,
+    ) -> libsql::Result<Vec<SavingsTool>> {
         let sql_with_project =
             "SELECT tool_name, COUNT(*), \
                     COALESCE(SUM(CASE WHEN before_tokens > after_tokens THEN before_tokens - after_tokens ELSE 0 END), 0) \
@@ -611,22 +657,19 @@ impl GlobalDb {
              FROM savings_ledger WHERE ts >= ?1 \
              GROUP BY tool_name ORDER BY COUNT(*) DESC, tool_name ASC";
 
-        let rows = match project.map(normalize_project_key) {
-            Some(p) => self.conn.query(sql_with_project, params![p, since]).await,
-            None => self.conn.query(sql_all, params![since]).await,
-        };
-        let Ok(mut rows) = rows else {
-            return Vec::new();
+        let mut rows = match project.map(normalize_project_key) {
+            Some(p) => self.conn.query(sql_with_project, params![p, since]).await?,
+            None => self.conn.query(sql_all, params![since]).await?,
         };
         let mut out = Vec::new();
-        while let Ok(Some(row)) = rows.next().await {
+        while let Some(row) = rows.next().await? {
             out.push(SavingsTool {
-                tool: row.get::<String>(0).unwrap_or_default(),
-                calls: row.get::<i64>(1).unwrap_or(0).max(0) as u64,
-                saved_tokens: row.get::<i64>(2).unwrap_or(0).max(0) as u64,
+                tool: row.get::<String>(0)?,
+                calls: row.get::<i64>(1)?.max(0) as u64,
+                saved_tokens: row.get::<i64>(2)?.max(0) as u64,
             });
         }
-        out
+        Ok(out)
     }
 
     /// Removes a project's row from the global DB. Best-effort.
@@ -638,33 +681,41 @@ impl GlobalDb {
             .await;
     }
 
-    /// Removes many project rows in a single statement. Returns the number of
-    /// rows actually deleted (0 on any error). Best-effort.
-    ///
-    /// Chunks the input at 256 paths per statement to stay well clear of
-    /// `SQLite`'s default 999-parameter limit while still reducing N round trips
-    /// to ⌈N/256⌉.
+    /// Removes many project rows. Returns the number of rows actually deleted.
+    /// Best-effort: a failed statement is skipped. Use
+    /// [`Self::try_delete_projects`] to learn about failures.
     pub async fn delete_projects(&self, project_paths: &[String]) -> usize {
-        const CHUNK: usize = 256;
         let mut total: usize = 0;
-        for chunk in project_paths.chunks(CHUNK) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders: Vec<&str> = chunk.iter().map(|_| "?").collect();
-            let sql = format!(
-                "DELETE FROM projects WHERE path IN ({})",
-                placeholders.join(",")
-            );
-            let values: Vec<libsql::Value> = chunk
-                .iter()
-                .map(|p| libsql::Value::Text(p.clone()))
-                .collect();
-            if let Ok(n) = self.conn.execute(&sql, values).await {
-                total = total.saturating_add(n as usize);
-            }
+        for chunk in project_paths.chunks(constants::DELETE_CHUNK) {
+            total = total.saturating_add(self.delete_project_chunk(chunk).await.unwrap_or(0));
         }
         total
+    }
+
+    /// Like [`Self::delete_projects`], but stops at the first failed statement
+    /// and reports it with the number of rows already deleted.
+    pub async fn try_delete_projects(
+        &self,
+        project_paths: &[String],
+    ) -> Result<usize, DeleteProjectsError> {
+        let mut deleted: usize = 0;
+        for chunk in project_paths.chunks(constants::DELETE_CHUNK) {
+            match self.delete_project_chunk(chunk).await {
+                Ok(count) => deleted = deleted.saturating_add(count),
+                Err(source) => return Err(DeleteProjectsError { deleted, source }),
+            }
+        }
+        Ok(deleted)
+    }
+
+    async fn delete_project_chunk(&self, paths: &[String]) -> libsql::Result<usize> {
+        let placeholders = vec!["?"; paths.len()].join(",");
+        let sql = format!("DELETE FROM projects WHERE path IN ({placeholders})");
+        let values: Vec<libsql::Value> = paths
+            .iter()
+            .map(|path| libsql::Value::Text(path.clone()))
+            .collect();
+        Ok(self.conn.execute(&sql, values).await? as usize)
     }
 
     /// Lists tracked project paths through a read-only connection, without
@@ -1231,6 +1282,78 @@ mod tests {
         );
         assert_eq!(db.cost_by_agent_since(100).await[0].cost_usd, 12.0);
         assert_eq!(db.cost_by_model_since(100).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn fallible_savings_reads_separate_empty_from_unreadable_ledgers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = GlobalDb::open_at(&dir.path().join("global.db"))
+            .await
+            .unwrap();
+        for project in [None, Some("/fixture")] {
+            assert!(db.try_savings_history(project, 0).await.unwrap().is_empty());
+            assert!(db.try_savings_by_tool(project, 0).await.unwrap().is_empty());
+        }
+
+        db.record_savings("/fixture", "read", 30, 10, 86_400).await;
+        let days = db.try_savings_history(None, 0).await.unwrap();
+        assert_eq!((days[0].day, days[0].saved_tokens), (86_400, 20));
+        let tools = db.try_savings_by_tool(None, 0).await.unwrap();
+        assert_eq!((tools[0].tool.as_str(), tools[0].calls), ("read", 1));
+
+        db.conn
+            .execute_batch("DROP TABLE savings_ledger")
+            .await
+            .unwrap();
+        for project in [None, Some("/fixture")] {
+            assert!(db.try_savings_history(project, 0).await.is_err());
+            assert!(db.try_savings_by_tool(project, 0).await.is_err());
+            assert!(db.savings_history(project, 0).await.is_empty());
+            assert!(db.savings_by_tool(project, 0).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_registry_deletions_report_partial_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = GlobalDb::open_at(&dir.path().join("global.db"))
+            .await
+            .unwrap();
+        // One full statement succeeds before the statement holding the last path fails.
+        let paths: Vec<_> = (0..=constants::DELETE_CHUNK)
+            .map(|index| format!("/fixture/{index}"))
+            .collect();
+        for path in &paths {
+            db.conn
+                .execute(
+                    "INSERT INTO projects (path) VALUES (?1)",
+                    params![path.as_str()],
+                )
+                .await
+                .unwrap();
+        }
+        let blocked = paths.last().unwrap();
+        db.conn
+            .execute_batch(&format!(
+                "CREATE TRIGGER reject_delete BEFORE DELETE ON projects
+                 WHEN old.path = '{blocked}'
+                 BEGIN SELECT RAISE(ABORT, 'fixture rejects deletion'); END"
+            ))
+            .await
+            .unwrap();
+
+        let error = db.try_delete_projects(&paths).await.unwrap_err();
+        assert_eq!(error.deleted, constants::DELETE_CHUNK);
+        assert!(error.to_string().contains("fixture rejects deletion"));
+        assert_eq!(db.list_project_paths().await, [blocked.as_str()]);
+        assert_eq!(db.delete_projects(&paths).await, 0);
+
+        db.conn
+            .execute_batch("DROP TRIGGER reject_delete")
+            .await
+            .unwrap();
+        assert_eq!(db.try_delete_projects(&paths).await.unwrap(), 1);
+        assert_eq!(db.try_delete_projects(&[]).await.unwrap(), 0);
     }
 
     #[tokio::test]

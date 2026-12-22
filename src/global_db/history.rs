@@ -105,6 +105,20 @@ impl GlobalDb {
         as_of: u64,
         limit: usize,
     ) -> libsql::Result<UsageHistory> {
+        self.usage_history_excluding(range, as_of, limit, &[]).await
+    }
+
+    /// Like [`Self::usage_history`], leaving out every turn recorded for
+    /// `excluded_providers`. Buckets, providers, models and the lifetime start
+    /// then describe the same set of turns. Retrieval savings are unaffected.
+    pub async fn usage_history_excluding(
+        &self,
+        range: UsageRange,
+        as_of: u64,
+        limit: usize,
+        excluded_providers: &[&str],
+    ) -> libsql::Result<UsageHistory> {
+        let excluded = serde_json::json!(excluded_providers).to_string();
         let as_of = as_of.min(i64::MAX as u64 - 1);
         let end = as_of + 1;
         let today = as_of / DAY * DAY;
@@ -116,9 +130,10 @@ impl GlobalDb {
                 let mut rows = self.conn.query(
                     "SELECT MIN(first) FROM (
                         SELECT MIN(timestamp) AS first FROM turns WHERE timestamp >= 0 AND timestamp < ?1
+                            AND agent NOT IN (SELECT value FROM json_each(?2))
                         UNION ALL
                         SELECT MIN(ts) AS first FROM savings_ledger WHERE ts >= 0 AND ts < ?1
-                    )", params![end as i64],
+                    )", params![end as i64, excluded.as_str()],
                 ).await?;
                 let first = match rows.next().await? {
                     Some(row) => row
@@ -150,8 +165,9 @@ impl GlobalDb {
                     SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens),
                     SUM(cache_write_tokens), SUM(NULLIF(cost_usd, 0.0)), COUNT(*)
              FROM turns WHERE timestamp >= ?1 AND timestamp < ?2
+                AND agent NOT IN (SELECT value FROM json_each(?4))
              GROUP BY bucket, agent, model ORDER BY bucket, agent, model",
-                params![start as i64, end as i64, width as i64],
+                params![start as i64, end as i64, width as i64, excluded.as_str()],
             )
             .await?;
 
@@ -354,6 +370,56 @@ mod tests {
             .buckets
             .iter()
             .all(|bucket| bucket.usage.recorded_tokens.is_none()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn excluded_providers_are_absent_from_every_usage_aggregate(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let db = GlobalDb::open_at(&temp.path().join("global.db"))
+            .await
+            .ok_or_else(|| std::io::Error::other("open test ledger"))?;
+        let now = 40 * DAY + 2 * HOUR;
+        for (timestamp, agent, cost) in [
+            (30 * DAY, "augment", 7.0),
+            (now, "augment", 3.0),
+            (now, "pi", 2.0),
+        ] {
+            assert!(
+                db.insert_turn(&CostTurn {
+                    message_id: format!("{timestamp}-{agent}"),
+                    project_hash: "test".to_owned(),
+                    session_id: "fixture".to_owned(),
+                    model: format!("{agent}-model"),
+                    timestamp,
+                    input_tokens: 10,
+                    output_tokens: 0,
+                    cache_write_tokens: 0,
+                    cache_read_tokens: 0,
+                    cost_usd: cost,
+                    category: "test".to_owned(),
+                    tool_names: String::new(),
+                    agent: agent.to_owned(),
+                    credits: None,
+                })
+                .await
+            );
+        }
+
+        let all = db.usage_history(UsageRange::Lifetime, now, 10).await?;
+        assert_eq!(all.start_unix_seconds, 30 * DAY);
+        assert_eq!(all.providers.len(), 2);
+
+        let pi = db
+            .usage_history_excluding(UsageRange::Lifetime, now, 10, &["augment", "droid"])
+            .await?;
+        assert_eq!(pi.start_unix_seconds, 40 * DAY);
+        assert_eq!(pi.buckets.len(), 1);
+        assert_eq!(pi.buckets[0].usage.reported_cost_usd, Some(2.0));
+        assert_eq!(pi.buckets[0].usage.recorded_tokens, Some(10));
+        assert_eq!(pi.providers.len(), 1);
+        assert_eq!(pi.models[0].model, "pi-model");
         Ok(())
     }
 }
