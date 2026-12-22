@@ -1331,14 +1331,15 @@ impl McpServer {
     }
 
     /// Whether one of the client's roots lies in the indexed project `root`.
-    async fn is_client_project(&self, root: &Path) -> bool {
+    async fn is_client_project(&self, root: &std::path::Path) -> bool {
         if !self.client_roots.load(Ordering::Relaxed) {
             return false;
         }
         let Some(roots) = self.client_requests.roots().await else {
             return false;
         };
-        let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let canonical =
+            |path: &std::path::Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         super::roots::projects_for_roots(&roots)
             .iter()
             .any(|project| canonical(project) == canonical(root))
