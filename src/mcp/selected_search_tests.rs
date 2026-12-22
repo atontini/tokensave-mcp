@@ -197,3 +197,31 @@ async fn project_found_through_client_roots_keeps_its_grants() {
     }
     assert_ne!(fallback_files(&root), Vec::<String>::new());
 }
+
+#[tokio::test]
+async fn selected_searches_report_an_index_being_built() {
+    let served = indexed_repository().await;
+    let other = indexed_repository().await;
+    let cg = TokenSave::open(served.path()).await.expect("open served");
+    let server = McpServer::new(cg, None).await;
+    let calls = [
+        (
+            "tokensave_search",
+            json!({ "graph_root": other.path(), "query": "missing_symbol" }),
+        ),
+        (
+            "tokensave_search_batch",
+            json!({ "graph_root": other.path(), "queries": ["missing_symbol"] }),
+        ),
+    ];
+    for building in [true, false] {
+        let lock = building
+            .then(|| crate::tokensave::try_acquire_sync_lock(other.path()).expect("sync lock"));
+        for (tool, args) in &calls {
+            let text = call(&server, tool, args.clone()).await;
+            assert_eq!(text.contains("index: building"), building, "{tool} {text}");
+            assert!(!text.contains("One native grep"), "{text}");
+        }
+        drop(lock);
+    }
+}

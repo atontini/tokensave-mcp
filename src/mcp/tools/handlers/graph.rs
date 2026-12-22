@@ -101,11 +101,19 @@ pub(super) async fn handle_search(
         record_grants,
     )
     .await;
+    let text_format = args
+        .get("format")
+        .and_then(Value::as_str)
+        .is_none_or(|f| f == "text");
+    if !record_grants && text_format && missed_during_build(cg, &result) {
+        if let Ok(output) = &mut result {
+            if let Some(text) = output.value["content"][0]["text"].as_str() {
+                output.value["content"][0]["text"] =
+                    json!(format!("{text}\n{INDEX_BUILDING_NOTE}"));
+            }
+        }
+    }
     if let Some(outcome) = granted {
-        let text_format = args
-            .get("format")
-            .and_then(Value::as_str)
-            .is_none_or(|f| f == "text");
         // A call without `graph_root` searched this server's start project,
         // which is not the agent's project once the session has moved (#1352).
         let searched = args.get("graph_root").is_none().then(|| cg.project_root());
@@ -182,6 +190,14 @@ async fn search_with_fallback(
 /// `graph_root` or found through the client's roots is. The graph a server serves is opened writable.
 fn is_selected_graph(cg: &TokenSave) -> bool {
     cg.db().is_read_only()
+}
+
+/// Whether a search missed while the searched index was being built or synced,
+/// for the note that a search without a grant still needs.
+fn missed_during_build(cg: &TokenSave, result: &Result<ToolResult>) -> bool {
+    use crate::search_fallback::SearchOutcome;
+    !matches!(search_outcome(result), SearchOutcome::Hit)
+        && crate::tokensave::sync_in_progress(cg.project_root())
 }
 
 /// Classify a search result for the native-search fallback policy.
@@ -321,6 +337,7 @@ pub(super) async fn handle_search_batch(
     let mut results = Vec::with_capacity(queries.len());
     let mut touched_files = HashSet::new();
     let mut granted = Vec::new();
+    let mut missed_while_building = false;
     for query in queries {
         let Some(query) = query
             .as_str()
@@ -342,6 +359,7 @@ pub(super) async fn handle_search_batch(
                 granted.push((query.to_owned(), outcome));
             }
         }
+        missed_while_building |= !record_grants && missed_during_build(cg, &found);
         let mut group = match found {
             Ok(output) => {
                 touched_files.extend(output.touched_files);
@@ -375,6 +393,9 @@ pub(super) async fn handle_search_batch(
         !granted.is_empty() && crate::tokensave::sync_in_progress(cg.project_root());
     if let Some(notes) = batch_fallback_notes(&granted, index_building) {
         content.push(json!({ "type": "text", "text": notes }));
+    }
+    if missed_while_building {
+        content.push(json!({ "type": "text", "text": INDEX_BUILDING_NOTE }));
     }
     Ok(ToolResult {
         value: json!({ "content": content }),
