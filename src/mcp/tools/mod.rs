@@ -31,6 +31,7 @@ pub use definitions::{
 };
 pub use definitions::{tool_capability, ToolCapability};
 pub(crate) use handlers::dependencies::osv_inventory;
+pub(crate) use handlers::dispatch_tool_call;
 pub use handlers::{handle_tool_call, handle_tool_call_with_session, SessionState};
 
 /// Maximum character length for a tool response before truncation.

@@ -86,12 +86,21 @@ pub(super) async fn handle_search(
     args: Value,
     scope_prefix: Option<&str>,
     session: Option<&SessionState>,
+    record_grants: bool,
 ) -> Result<ToolResult> {
     let Some(query) = args.get("query").and_then(Value::as_str).map(str::to_owned) else {
         return search_one(cg, &args, scope_prefix, session, false).await;
     };
-    let (mut result, granted) =
-        search_with_fallback(cg, &args, &query, scope_prefix, session, false).await;
+    let (mut result, granted) = search_with_fallback(
+        cg,
+        &args,
+        &query,
+        scope_prefix,
+        session,
+        false,
+        record_grants,
+    )
+    .await;
     if let Some(outcome) = granted {
         let text_format = args
             .get("format")
@@ -115,8 +124,8 @@ pub(super) async fn handle_search(
 ///
 /// Returns the result and, when a grant was recorded, the outcome that
 /// earned it. Shared by `tokensave_search` and each query of
-/// `tokensave_search_batch` (#1336), so both follow one policy. A search of a
-/// graph selected with `graph_root` is retried but never recorded.
+/// `tokensave_search_batch` (#1336), so both follow one policy. Without
+/// `record_grants` a search is retried but never recorded.
 async fn search_with_fallback(
     cg: &TokenSave,
     args: &Value,
@@ -124,6 +133,7 @@ async fn search_with_fallback(
     scope_prefix: Option<&str>,
     session: Option<&SessionState>,
     batch: bool,
+    record_grants: bool,
 ) -> (
     Result<ToolResult>,
     Option<crate::search_fallback::SearchOutcome>,
@@ -147,9 +157,9 @@ async fn search_with_fallback(
             "fallback_outcome",
             || json!({ "outcome": format!("{outcome:?}"), "attempts": attempt, "batch": batch }),
         );
-        // Another project's graph is selected read-only: recording a grant
-        // would write into that project's state (tokensave-cli#1441).
-        if is_selected_graph(cg) {
+        // A grant is written into the searched project's state, which a call
+        // naming another project must not touch (tokensave-cli#1441).
+        if !record_grants {
             return (result, None);
         }
         let granted = match fallback.record(None, query, outcome, now) {
@@ -169,7 +179,7 @@ async fn search_with_fallback(
 }
 
 /// Whether `cg` was opened read-only, as every graph selected with
-/// `graph_root` is. The graph a server serves is opened writable.
+/// `graph_root` or found through the client's roots is. The graph a server serves is opened writable.
 fn is_selected_graph(cg: &TokenSave) -> bool {
     cg.db().is_read_only()
 }
@@ -290,6 +300,7 @@ pub(super) async fn handle_search_batch(
     mut args: Value,
     scope_prefix: Option<&str>,
     session: Option<&SessionState>,
+    record_grants: bool,
 ) -> Result<ToolResult> {
     use super::super::search_batch_limits as limits;
 
@@ -324,7 +335,8 @@ pub(super) async fn handle_search_batch(
         // Each query follows the single-search fallback policy on its own: a
         // hit leaves no grant, and a non-hit grants that query only (#1336).
         let (found, outcome) =
-            search_with_fallback(cg, &args, query, scope_prefix, session, true).await;
+            search_with_fallback(cg, &args, query, scope_prefix, session, true, record_grants)
+                .await;
         if let Some(outcome) = outcome {
             if !granted.iter().any(|(seen, _)| seen == query) {
                 granted.push((query.to_owned(), outcome));

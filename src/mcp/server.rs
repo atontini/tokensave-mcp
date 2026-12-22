@@ -28,11 +28,12 @@ use super::graph_scope::{
     FEDERATABLE_TOOLS,
 };
 use super::tools::{
-    baseline_policy, cap_baseline, disabled_area_message, get_listed_tool_definitions,
-    get_tool_definitions, handle_tool_call_with_session, is_always_load, is_disabled_tool,
-    is_graph_scoped_tool, is_hidden_tool, is_read_only_tool, is_selectorless_local_graph_tool,
-    is_tool_area, request_overhead_tokens, schema_overhead_tokens, settle_session_debt, tool_area,
-    without_disabled_references, SessionState, CORE_TOOLS, MORE_TOOL, TOOL_AREAS,
+    baseline_policy, cap_baseline, disabled_area_message, dispatch_tool_call,
+    get_listed_tool_definitions, get_tool_definitions, handle_tool_call_with_session,
+    is_always_load, is_disabled_tool, is_graph_scoped_tool, is_hidden_tool, is_read_only_tool,
+    is_selectorless_local_graph_tool, is_tool_area, request_overhead_tokens,
+    schema_overhead_tokens, settle_session_debt, tool_area, without_disabled_references,
+    SessionState, CORE_TOOLS, MORE_TOOL, TOOL_AREAS,
 };
 use super::transport::{ErrorCode, JsonRpcRequest, JsonRpcResponse};
 
@@ -3923,6 +3924,7 @@ impl McpServer {
         // roots, as if that call had named it. An explicit `graph_root`
         // always wins, and a default project is never second-guessed.
         let mut roots_refusal = None;
+        let named_graph = selection.is_some();
         let selection = match selection {
             None if self.cg.is_none() && self.graph_scoped_tools.contains(tool_name) => {
                 match self.project_from_client_roots().await {
@@ -4167,13 +4169,14 @@ impl McpServer {
             },
         );
         let baseline = baseline_policy(tool_name, &arguments);
-        let dispatch_outcome = handle_tool_call_with_session(
+        let dispatch_outcome = dispatch_tool_call(
             dispatch_graph,
             tool_name,
             arguments,
             server_stats,
             scope_prefix,
             selected.is_some(),
+            !named_graph,
             Some(&self.session_state),
         )
         .await;

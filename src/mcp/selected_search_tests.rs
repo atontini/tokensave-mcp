@@ -171,3 +171,29 @@ async fn branch_selected_literal_search_refuses_another_checkout() {
     assert!(!text.contains("detached_only"), "{text}");
     assert!(text.contains("feature"), "{text}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_found_through_client_roots_keeps_its_grants() {
+    let project = indexed_repository().await;
+    let root = project.path().canonicalize().expect("canonical root");
+    for (named, granted) in [(false, true), (true, false)] {
+        let server = McpServer::new_without_project(Vec::new()).await;
+        let mut arguments = json!({ "query": format!("missing_{named}") });
+        if named {
+            arguments["graph_root"] = json!(root);
+        }
+        let before = fallback_files(&root).len();
+        let response = super::lifecycle_tests::call_with_client_roots(
+            &server,
+            &[&root],
+            "tokensave_search",
+            arguments,
+        )
+        .await;
+        let text = response.to_string();
+        assert_eq!(text.contains("One native grep"), granted, "{text}");
+        assert_eq!(before == 0, !named, "{text}");
+    }
+    assert_ne!(fallback_files(&root), Vec::<String>::new());
+}
