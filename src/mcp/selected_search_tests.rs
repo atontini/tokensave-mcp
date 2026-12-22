@@ -104,14 +104,14 @@ async fn selected_searches_leave_no_fallback_state() {
     assert_eq!(fallback_files(other.path()), Vec::<String>::new());
     assert_eq!(fallback_files(served.path()), Vec::<String>::new());
 
-    // The served graph keeps its grants.
-    let text = call(
-        &server,
-        "tokensave_search",
+    // The served graph keeps its grants, also when the call names it.
+    for args in [
         json!({ "query": "missing_symbol" }),
-    )
-    .await;
-    assert!(text.contains("One native grep"), "{text}");
+        json!({ "graph_root": served.path(), "query": "missing_symbol" }),
+    ] {
+        let text = call(&server, "tokensave_search", args).await;
+        assert!(text.contains("One native grep"), "{text}");
+    }
     assert_ne!(fallback_files(served.path()), Vec::<String>::new());
 }
 

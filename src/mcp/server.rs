@@ -4176,7 +4176,8 @@ impl McpServer {
             server_stats,
             scope_prefix,
             selected.is_some(),
-            !named_graph,
+            // A `graph_root` naming the served project selects no other graph.
+            !named_graph || selected.is_none(),
             Some(&self.session_state),
         )
         .await;
