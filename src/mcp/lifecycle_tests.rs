@@ -332,7 +332,7 @@ async fn gain_reports_the_savings_ledger() {
 
 /// Runs `server` over the in-memory transport, answering `roots/list` with
 /// `roots`, and returns the response to one `tools/call`.
-async fn call_with_client_roots(
+pub(super) async fn call_with_client_roots(
     server: &Arc<McpServer>,
     roots: &[&Path],
     name: &str,

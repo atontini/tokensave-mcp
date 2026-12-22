@@ -28,8 +28,8 @@ use super::graph_scope::{
     FEDERATABLE_TOOLS,
 };
 use super::tools::{
-    baseline_policy, cap_baseline, disabled_area_message, get_listed_tool_definitions,
-    get_tool_definitions, handle_tool_call_with_session, is_always_load, is_disabled_tool,
+    baseline_policy, cap_baseline, disabled_area_message, dispatch_tool_call,
+    get_listed_tool_definitions, get_tool_definitions, is_always_load, is_disabled_tool,
     is_graph_scoped_tool, is_hidden_tool, is_read_only_tool, is_selectorless_local_graph_tool,
     is_tool_area, request_overhead_tokens, schema_overhead_tokens, settle_session_debt, tool_area,
     without_disabled_references, SessionState, CORE_TOOLS, MORE_TOOL, TOOL_AREAS,
@@ -1118,6 +1118,7 @@ impl McpServer {
             || json!({ "selection": "federated", "roots": kept.len(), "branch_requested": selection.branch.is_some() }),
         );
         let branch = selection.branch.clone();
+        let own_projects = self.grant_projects(tool_name).await;
 
         let mut parts: Vec<(String, crate::mcp::tools::ToolResult)> = Vec::new();
         let mut failures: Vec<String> = Vec::new();
@@ -1139,13 +1140,14 @@ impl McpServer {
                 failures.push(format!("{}: {error}", root.display()));
                 continue;
             }
-            let outcome = handle_tool_call_with_session(
+            let outcome = dispatch_tool_call(
                 &selected.cg,
                 tool_name,
                 root_args,
                 None,
                 None,
                 true,
+                is_listed_project(&own_projects, selected.cg.project_root()),
                 Some(&self.session_state),
             )
             .await;
@@ -1327,6 +1329,29 @@ impl McpServer {
                     .join(", ")
             )),
         }
+    }
+
+    /// The projects a search called as `tool_name` may record a native-search
+    /// grant in, as canonical paths: the served one and those that contain the
+    /// client's roots. Empty for a tool that records none.
+    async fn grant_projects(&self, tool_name: &str) -> Vec<PathBuf> {
+        if !matches!(tool_name, "tokensave_search" | "tokensave_search_batch") {
+            return Vec::new();
+        }
+        let mut projects: Vec<PathBuf> = self
+            .served_root()
+            .map(|root| root.to_path_buf())
+            .into_iter()
+            .collect();
+        if self.client_roots.load(Ordering::Relaxed) {
+            if let Some(roots) = self.client_requests.roots().await {
+                projects.extend(super::roots::projects_for_roots(&roots));
+            }
+        }
+        projects
+            .into_iter()
+            .map(|project| project.canonicalize().unwrap_or(project))
+            .collect()
     }
 
     /// The client's roots as local absolute paths, asked for now. Empty when
@@ -3923,6 +3948,7 @@ impl McpServer {
         // roots, as if that call had named it. An explicit `graph_root`
         // always wins, and a default project is never second-guessed.
         let mut roots_refusal = None;
+        let named_graph = selection.is_some();
         let selection = match selection {
             None if self.cg.is_none() && self.graph_scoped_tools.contains(tool_name) => {
                 match self.project_from_client_roots().await {
@@ -4167,13 +4193,23 @@ impl McpServer {
             },
         );
         let baseline = baseline_policy(tool_name, &arguments);
-        let dispatch_outcome = handle_tool_call_with_session(
+        // A `graph_root` can name the served project or one that the client
+        // works in, and neither selects another project's state.
+        let record_grants = match selected.as_ref() {
+            Some(selected) if named_graph => {
+                let own = self.grant_projects(tool_name).await;
+                is_listed_project(&own, selected.cg.project_root())
+            }
+            _ => true,
+        };
+        let dispatch_outcome = dispatch_tool_call(
             dispatch_graph,
             tool_name,
             arguments,
             server_stats,
             scope_prefix,
             selected.is_some(),
+            record_grants,
             Some(&self.session_state),
         )
         .await;
@@ -5451,6 +5487,16 @@ mod index_build_tests {
     }
 }
 
+/// Whether `root` is one of `projects`, which are canonical paths.
+fn is_listed_project(projects: &[PathBuf], root: &std::path::Path) -> bool {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    projects.contains(&root)
+}
+
 #[cfg(test)]
 #[path = "lifecycle_tests.rs"]
 mod lifecycle_tests;
+
+#[cfg(test)]
+#[path = "selected_search_tests.rs"]
+mod selected_search_tests;

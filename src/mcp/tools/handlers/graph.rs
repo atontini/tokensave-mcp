@@ -86,17 +86,34 @@ pub(super) async fn handle_search(
     args: Value,
     scope_prefix: Option<&str>,
     session: Option<&SessionState>,
+    record_grants: bool,
 ) -> Result<ToolResult> {
     let Some(query) = args.get("query").and_then(Value::as_str).map(str::to_owned) else {
         return search_one(cg, &args, scope_prefix, session, false).await;
     };
-    let (mut result, granted) =
-        search_with_fallback(cg, &args, &query, scope_prefix, session, false).await;
+    let (mut result, granted) = search_with_fallback(
+        cg,
+        &args,
+        &query,
+        scope_prefix,
+        session,
+        false,
+        record_grants,
+    )
+    .await;
+    let text_format = args
+        .get("format")
+        .and_then(Value::as_str)
+        .is_none_or(|f| f == "text");
+    if !record_grants && text_format && missed_during_build(cg, &result) {
+        if let Ok(output) = &mut result {
+            if let Some(text) = output.value["content"][0]["text"].as_str() {
+                output.value["content"][0]["text"] =
+                    json!(format!("{text}\n{INDEX_BUILDING_NOTE}"));
+            }
+        }
+    }
     if let Some(outcome) = granted {
-        let text_format = args
-            .get("format")
-            .and_then(Value::as_str)
-            .is_none_or(|f| f == "text");
         // A call without `graph_root` searched this server's start project,
         // which is not the agent's project once the session has moved (#1352).
         let searched = args.get("graph_root").is_none().then(|| cg.project_root());
@@ -115,7 +132,8 @@ pub(super) async fn handle_search(
 ///
 /// Returns the result and, when a grant was recorded, the outcome that
 /// earned it. Shared by `tokensave_search` and each query of
-/// `tokensave_search_batch` (#1336), so both follow one policy.
+/// `tokensave_search_batch` (#1336), so both follow one policy. Without
+/// `record_grants` a search is retried but never recorded.
 async fn search_with_fallback(
     cg: &TokenSave,
     args: &Value,
@@ -123,6 +141,7 @@ async fn search_with_fallback(
     scope_prefix: Option<&str>,
     session: Option<&SessionState>,
     batch: bool,
+    record_grants: bool,
 ) -> (
     Result<ToolResult>,
     Option<crate::search_fallback::SearchOutcome>,
@@ -146,6 +165,11 @@ async fn search_with_fallback(
             "fallback_outcome",
             || json!({ "outcome": format!("{outcome:?}"), "attempts": attempt, "batch": batch }),
         );
+        // A grant is written into the searched project's state, which a call
+        // naming another project must not touch (tokensave-cli#1441).
+        if !record_grants {
+            return (result, None);
+        }
         let granted = match fallback.record(None, query, outcome, now) {
             Ok(recorded) => recorded.granted.then_some(outcome),
             Err(error) => {
@@ -160,6 +184,20 @@ async fn search_with_fallback(
         };
         return (result, granted);
     }
+}
+
+/// Whether `cg` was opened read-only, as every graph selected with
+/// `graph_root` or found through the client's roots is. The graph a server serves is opened writable.
+fn is_selected_graph(cg: &TokenSave) -> bool {
+    cg.db().is_read_only()
+}
+
+/// Whether a search missed while the searched index was being built or synced,
+/// for the note that a search without a grant still needs.
+fn missed_during_build(cg: &TokenSave, result: &Result<ToolResult>) -> bool {
+    use crate::search_fallback::SearchOutcome;
+    !matches!(search_outcome(result), SearchOutcome::Hit)
+        && crate::tokensave::sync_in_progress(cg.project_root())
 }
 
 /// Classify a search result for the native-search fallback policy.
@@ -278,6 +316,7 @@ pub(super) async fn handle_search_batch(
     mut args: Value,
     scope_prefix: Option<&str>,
     session: Option<&SessionState>,
+    record_grants: bool,
 ) -> Result<ToolResult> {
     use super::super::search_batch_limits as limits;
 
@@ -298,6 +337,7 @@ pub(super) async fn handle_search_batch(
     let mut results = Vec::with_capacity(queries.len());
     let mut touched_files = HashSet::new();
     let mut granted = Vec::new();
+    let mut missed_while_building = false;
     for query in queries {
         let Some(query) = query
             .as_str()
@@ -312,12 +352,14 @@ pub(super) async fn handle_search_batch(
         // Each query follows the single-search fallback policy on its own: a
         // hit leaves no grant, and a non-hit grants that query only (#1336).
         let (found, outcome) =
-            search_with_fallback(cg, &args, query, scope_prefix, session, true).await;
+            search_with_fallback(cg, &args, query, scope_prefix, session, true, record_grants)
+                .await;
         if let Some(outcome) = outcome {
             if !granted.iter().any(|(seen, _)| seen == query) {
                 granted.push((query.to_owned(), outcome));
             }
         }
+        missed_while_building |= !record_grants && missed_during_build(cg, &found);
         let mut group = match found {
             Ok(output) => {
                 touched_files.extend(output.touched_files);
@@ -351,6 +393,9 @@ pub(super) async fn handle_search_batch(
         !granted.is_empty() && crate::tokensave::sync_in_progress(cg.project_root());
     if let Some(notes) = batch_fallback_notes(&granted, index_building) {
         content.push(json!({ "type": "text", "text": notes }));
+    }
+    if missed_while_building {
+        content.push(json!({ "type": "text", "text": INDEX_BUILDING_NOTE }));
     }
     Ok(ToolResult {
         value: json!({ "content": content }),
@@ -754,6 +799,53 @@ async fn scan_literal_chunk(
     Ok(scanned)
 }
 
+/// Checks that a literal search of a selected graph may read the working tree.
+///
+/// The scan takes its paths from the graph but its text from the files on
+/// disk, so with another branch checked out it would present that branch's
+/// text as the selected one's (tokensave-cli#1440). A branch named by the
+/// caller must therefore be checked out. Without a named branch the caller
+/// asked for the project as it is: a fallback index still finds the files,
+/// and the returned note says where the text comes from.
+///
+/// # Errors
+///
+/// Returns [`TokenSaveError::Config`] when the selected branch is not the one
+/// checked out.
+fn selected_checkout_note(cg: &TokenSave) -> Result<Option<String>> {
+    if !is_selected_graph(cg) {
+        return Ok(None);
+    }
+    // No serving branch: the project has a single index of its working tree.
+    let Some(served) = cg.serving_branch() else {
+        return Ok(None);
+    };
+    let checked_out = crate::branch::current_branch(cg.project_root());
+    if checked_out.as_deref() == Some(served) {
+        return Ok(None);
+    }
+    let checkout = checked_out.map_or_else(
+        || "a detached HEAD".to_string(),
+        |branch| format!("branch {}", json!(branch)),
+    );
+    let served = json!(served);
+    if cg.is_fallback() {
+        return Ok(Some(format!(
+            "The matching text comes from the selected project's working tree ({checkout}), not \
+             from branch {served}, whose index only supplied the list of files. Files missing \
+             from that index were not searched."
+        )));
+    }
+    Err(TokenSaveError::Config {
+        message: format!(
+            "literal search reads the selected project's working tree, which has {checkout} \
+             checked out, not the selected branch {served}. Omit graph_branch to search the \
+             working tree, check out {served} there, or search without `literal` to query the \
+             index of {served}."
+        ),
+    })
+}
+
 /// Literal (exact-substring, case-sensitive) search over the source text of the
 /// project's indexed files.
 ///
@@ -794,6 +886,7 @@ async fn handle_literal_search(
     }
 
     let project_root = cg.project_root();
+    let checkout_note = selected_checkout_note(cg)?;
     let mut files = cg.get_all_files().await?;
     files.sort_by(|a, b| a.path.cmp(&b.path));
     // Every path the index holds a row for, captured *before* the caller's own
@@ -866,7 +959,13 @@ async fn handle_literal_search(
             }
             // The node lookup is one database round-trip, so it happens only
             // for the files that matched (#685).
-            let nodes = cg.get_nodes_by_file(path).await.unwrap_or_default();
+            // Another commit's line ranges do not describe this text, so a
+            // borrowed index names no enclosing symbol.
+            let nodes = if checkout_note.is_some() {
+                Vec::new()
+            } else {
+                cg.get_nodes_by_file(path).await.unwrap_or_default()
+            };
 
             for (line0, text) in scan.hits {
                 if matches.len() >= limit {
@@ -906,6 +1005,14 @@ async fn handle_literal_search(
             break;
         }
     }
+    // A checkout during the scan would mix the text of two branches.
+    if selected_checkout_note(cg)? != checkout_note {
+        return Err(TokenSaveError::Config {
+            message: "another branch was checked out in the selected project during the literal \
+                      search; search again"
+                .to_string(),
+        });
+    }
     // A scan that stopped early cannot claim an exact total, and the answer
     // is a capped one: there are at least as many matches as were counted.
     let total_exact = complete;
@@ -938,6 +1045,9 @@ async fn handle_literal_search(
                 ),
             );
         }
+    }
+    if let (Some(note), Some(object)) = (&checkout_note, payload.as_object_mut()) {
+        object.insert("checkout_note".to_string(), json!(note));
     }
     // A literal answer that scanned only part of the project must say so:
     // `count` otherwise reads as "these are all the occurrences" (#442).
@@ -975,6 +1085,9 @@ async fn handle_literal_search(
         } else {
             format!("count: {}\n\n", matches.len())
         };
+        if let Some(note) = &checkout_note {
+            let _ = writeln!(text, "NOTE: {note}\n");
+        }
         for m in &matches {
             let file = m["file"].as_str().unwrap_or_default();
             let line = m["line"].as_u64().unwrap_or(0);

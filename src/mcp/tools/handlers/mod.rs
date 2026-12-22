@@ -712,10 +712,37 @@ pub async fn handle_tool_call(
 pub async fn handle_tool_call_with_session(
     cg: &TokenSave,
     tool_name: &str,
+    args: Value,
+    server_stats: Option<Value>,
+    scope_prefix: Option<&str>,
+    selected_graph: bool,
+    session: Option<&SessionState>,
+) -> Result<ToolResult> {
+    dispatch_tool_call(
+        cg,
+        tool_name,
+        args,
+        server_stats,
+        scope_prefix,
+        selected_graph,
+        !selected_graph,
+        session,
+    )
+    .await
+}
+
+/// Dispatches a tool call. `record_grants` is whether a search may record a
+/// native-search grant in the state of the project it searched, which is the
+/// caller's own project unless the call named another one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_tool_call(
+    cg: &TokenSave,
+    tool_name: &str,
     mut args: Value,
     server_stats: Option<Value>,
     scope_prefix: Option<&str>,
     selected_graph: bool,
+    record_grants: bool,
     session: Option<&SessionState>,
 ) -> Result<ToolResult> {
     normalize_path_args(
@@ -731,9 +758,11 @@ pub async fn handle_tool_call_with_session(
         "tool_name must start with 'tokensave_' prefix"
     );
     match tool_name {
-        "tokensave_search" => graph::handle_search(cg, args, scope_prefix, session).await,
+        "tokensave_search" => {
+            graph::handle_search(cg, args, scope_prefix, session, record_grants).await
+        }
         "tokensave_search_batch" => {
-            graph::handle_search_batch(cg, args, scope_prefix, session).await
+            graph::handle_search_batch(cg, args, scope_prefix, session, record_grants).await
         }
         "tokensave_context" => graph::handle_context(cg, args, scope_prefix).await,
         "tokensave_callers" => graph::handle_callers(cg, args, scope_prefix, session).await,
