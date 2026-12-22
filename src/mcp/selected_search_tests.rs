@@ -93,7 +93,13 @@ async fn selected_searches_leave_no_fallback_state() {
             }
         }
         let args = json!({ "graph_root": one, "queries": [query] });
-        call(&server, "tokensave_search_batch", args).await;
+        let text = call(&server, "tokensave_search_batch", args).await;
+        assert!(text.contains("results"), "{text}");
+        assert_eq!(
+            text.contains("main_marker"),
+            query == "main_marker",
+            "{text}"
+        );
     }
     assert_eq!(fallback_files(other.path()), Vec::<String>::new());
     assert_eq!(fallback_files(served.path()), Vec::<String>::new());
@@ -106,7 +112,7 @@ async fn selected_searches_leave_no_fallback_state() {
     )
     .await;
     assert!(text.contains("One native grep"), "{text}");
-    assert!(!fallback_files(served.path()).is_empty());
+    assert_ne!(fallback_files(served.path()), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -121,15 +127,23 @@ async fn branch_selected_literal_search_refuses_another_checkout() {
     let text = call(&server, "tokensave_search", literal(Some("main"))).await;
     assert!(text.contains("main_marker"), "{text}");
     assert!(!text.contains("NOTE:"), "{text}");
+    let batch = json!({
+        "graph_root": root, "graph_branch": "main", "queries": ["pub fn "], "literal": true
+    });
+    let text = call(&server, "tokensave_search_batch", batch.clone()).await;
+    assert!(text.contains("main_marker"), "{text}");
 
     git(root, &["checkout", "-q", "--detach"]);
     commit(root, "pub fn detached_only() {}\n");
     let text = call(&server, "tokensave_search", literal(Some("main"))).await;
     assert!(!text.contains("detached_only"), "{text}");
     assert!(text.contains("a detached HEAD"), "{text}");
-    let batch = json!({ "graph_root": root, "graph_branch": "main", "queries": ["pub fn "], "literal": true });
     let text = call(&server, "tokensave_search_batch", batch).await;
     assert!(!text.contains("detached_only"), "{text}");
+    assert!(
+        text.contains("results") && text.contains("a detached HEAD"),
+        "{text}"
+    );
 
     // Symbol search reads the index, so it still answers for the branch.
     let symbols = json!({ "graph_root": root, "graph_branch": "main", "query": "main_marker" });
@@ -143,6 +157,14 @@ async fn branch_selected_literal_search_refuses_another_checkout() {
         text.contains("NOTE: The matching text comes from"),
         "{text}"
     );
+
+    // The borrowed index holds another commit's symbols, so none is named.
+    let mut with_ids = literal(None);
+    with_ids["ids"] = json!(true);
+    with_ids["format"] = json!("json");
+    let text = call(&server, "tokensave_search", with_ids).await;
+    assert!(text.contains("detached_only"), "{text}");
+    assert!(!text.contains("main_marker"), "{text}");
 
     git(root, &["checkout", "-q", "-b", "feature"]);
     let text = call(&server, "tokensave_search", literal(Some("main"))).await;

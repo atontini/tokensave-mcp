@@ -926,7 +926,13 @@ async fn handle_literal_search(
             }
             // The node lookup is one database round-trip, so it happens only
             // for the files that matched (#685).
-            let nodes = cg.get_nodes_by_file(path).await.unwrap_or_default();
+            // Another commit's line ranges do not describe this text, so a
+            // borrowed index names no enclosing symbol.
+            let nodes = if checkout_note.is_some() {
+                Vec::new()
+            } else {
+                cg.get_nodes_by_file(path).await.unwrap_or_default()
+            };
 
             for (line0, text) in scan.hits {
                 if matches.len() >= limit {
@@ -965,6 +971,14 @@ async fn handle_literal_search(
             complete = false;
             break;
         }
+    }
+    // A checkout during the scan would mix the text of two branches.
+    if selected_checkout_note(cg)? != checkout_note {
+        return Err(TokenSaveError::Config {
+            message: "another branch was checked out in the selected project during the literal \
+                      search; search again"
+                .to_string(),
+        });
     }
     // A scan that stopped early cannot claim an exact total, and the answer
     // is a capped one: there are at least as many matches as were counted.
