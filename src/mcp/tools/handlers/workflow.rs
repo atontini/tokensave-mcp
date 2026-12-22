@@ -284,6 +284,7 @@ pub(super) async fn handle_run_affected_tests(cg: &TokenSave, args: Value) -> Re
     // filter. We use `--` to pass them through.
     let mut cmd = Command::new("cargo");
     cmd.current_dir(&project_root)
+        .stdin(std::process::Stdio::null())
         .arg("test")
         .arg("--no-fail-fast");
     if profile == "release" {
@@ -395,6 +396,7 @@ fn tail(s: &str, n: usize) -> String {
 /// affected tests is reported as a no-op above.
 async fn git_changed_paths(project_root: &std::path::Path) -> Vec<String> {
     let Ok(output) = Command::new("git")
+        .stdin(std::process::Stdio::null())
         .args(["diff", "--name-only", "HEAD"])
         .current_dir(project_root)
         .output()

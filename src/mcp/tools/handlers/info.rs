@@ -2272,6 +2272,7 @@ fn params_substring(signature: &str) -> &str {
 /// `None` when the path is untracked or the project is not a git repository.
 fn last_commit_timestamp(project_root: &std::path::Path, relative: &str) -> Option<i64> {
     let output = std::process::Command::new("git")
+        .stdin(std::process::Stdio::null())
         .arg("-C")
         .arg(project_root)
         .args(["log", "-1", "--format=%ct", "--"])
