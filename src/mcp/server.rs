@@ -1330,6 +1330,20 @@ impl McpServer {
         }
     }
 
+    /// Whether one of the client's roots lies in the indexed project `root`.
+    async fn is_client_project(&self, root: &Path) -> bool {
+        if !self.client_roots.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(roots) = self.client_requests.roots().await else {
+            return false;
+        };
+        let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        super::roots::projects_for_roots(&roots)
+            .iter()
+            .any(|project| canonical(project) == canonical(root))
+    }
+
     /// The client's roots as local absolute paths, asked for now. Empty when
     /// the client has no `roots` capability or does not answer.
     async fn client_root_paths(&self) -> Vec<PathBuf> {
@@ -4169,6 +4183,15 @@ impl McpServer {
             },
         );
         let baseline = baseline_policy(tool_name, &arguments);
+        // A `graph_root` can name the served project or one that the client
+        // works in, and neither selects another project's state.
+        let record_grants = match selected.as_ref() {
+            Some(selected) if named_graph => {
+                matches!(tool_name, "tokensave_search" | "tokensave_search_batch")
+                    && self.is_client_project(selected.cg.project_root()).await
+            }
+            _ => true,
+        };
         let dispatch_outcome = dispatch_tool_call(
             dispatch_graph,
             tool_name,
@@ -4176,8 +4199,7 @@ impl McpServer {
             server_stats,
             scope_prefix,
             selected.is_some(),
-            // A `graph_root` naming the served project selects no other graph.
-            !named_graph || selected.is_none(),
+            record_grants,
             Some(&self.session_state),
         )
         .await;

@@ -177,13 +177,15 @@ async fn branch_selected_literal_search_refuses_another_checkout() {
 async fn project_found_through_client_roots_keeps_its_grants() {
     let project = indexed_repository().await;
     let root = project.path().canonicalize().expect("canonical root");
-    for (named, granted) in [(false, true), (true, false)] {
+    let other = indexed_repository().await;
+    let elsewhere = other.path().canonicalize().expect("canonical root");
+    // The client works in `root`, whether or not a call names it.
+    for (named, granted) in [(None, true), (Some(&root), true), (Some(&elsewhere), false)] {
         let server = McpServer::new_without_project(Vec::new()).await;
-        let mut arguments = json!({ "query": format!("missing_{named}") });
-        if named {
-            arguments["graph_root"] = json!(root);
+        let mut arguments = json!({ "query": format!("missing_{}", named.is_some()) });
+        if let Some(named) = named {
+            arguments["graph_root"] = json!(named);
         }
-        let before = fallback_files(&root).len();
         let response = super::lifecycle_tests::call_with_client_roots(
             &server,
             &[&root],
@@ -193,9 +195,9 @@ async fn project_found_through_client_roots_keeps_its_grants() {
         .await;
         let text = response.to_string();
         assert_eq!(text.contains("One native grep"), granted, "{text}");
-        assert_eq!(before == 0, !named, "{text}");
     }
     assert_ne!(fallback_files(&root), Vec::<String>::new());
+    assert_eq!(fallback_files(&elsewhere), Vec::<String>::new());
 }
 
 #[tokio::test]
