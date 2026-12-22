@@ -115,7 +115,8 @@ pub(super) async fn handle_search(
 ///
 /// Returns the result and, when a grant was recorded, the outcome that
 /// earned it. Shared by `tokensave_search` and each query of
-/// `tokensave_search_batch` (#1336), so both follow one policy.
+/// `tokensave_search_batch` (#1336), so both follow one policy. A search of a
+/// graph selected with `graph_root` is retried but never recorded.
 async fn search_with_fallback(
     cg: &TokenSave,
     args: &Value,
@@ -146,6 +147,11 @@ async fn search_with_fallback(
             "fallback_outcome",
             || json!({ "outcome": format!("{outcome:?}"), "attempts": attempt, "batch": batch }),
         );
+        // Another project's graph is selected read-only: recording a grant
+        // would write into that project's state (tokensave-cli#1441).
+        if is_selected_graph(cg) {
+            return (result, None);
+        }
         let granted = match fallback.record(None, query, outcome, now) {
             Ok(recorded) => recorded.granted.then_some(outcome),
             Err(error) => {
@@ -160,6 +166,12 @@ async fn search_with_fallback(
         };
         return (result, granted);
     }
+}
+
+/// Whether `cg` was opened read-only, as every graph selected with
+/// `graph_root` is. The graph a server serves is opened writable.
+fn is_selected_graph(cg: &TokenSave) -> bool {
+    cg.db().is_read_only()
 }
 
 /// Classify a search result for the native-search fallback policy.
@@ -754,6 +766,53 @@ async fn scan_literal_chunk(
     Ok(scanned)
 }
 
+/// Checks that a literal search of a selected graph may read the working tree.
+///
+/// The scan takes its paths from the graph but its text from the files on
+/// disk, so with another branch checked out it would present that branch's
+/// text as the selected one's (tokensave-cli#1440). A branch named by the
+/// caller must therefore be checked out. Without a named branch the caller
+/// asked for the project as it is: a fallback index still finds the files,
+/// and the returned note says where the text comes from.
+///
+/// # Errors
+///
+/// Returns [`TokenSaveError::Config`] when the selected branch is not the one
+/// checked out.
+fn selected_checkout_note(cg: &TokenSave) -> Result<Option<String>> {
+    if !is_selected_graph(cg) {
+        return Ok(None);
+    }
+    // No serving branch: the project has a single index of its working tree.
+    let Some(served) = cg.serving_branch() else {
+        return Ok(None);
+    };
+    let checked_out = crate::branch::current_branch(cg.project_root());
+    if checked_out.as_deref() == Some(served) {
+        return Ok(None);
+    }
+    let checkout = checked_out.map_or_else(
+        || "a detached HEAD".to_string(),
+        |branch| format!("branch {}", json!(branch)),
+    );
+    let served = json!(served);
+    if cg.is_fallback() {
+        return Ok(Some(format!(
+            "The matching text comes from the selected project's working tree ({checkout}), not \
+             from branch {served}, whose index only supplied the list of files. Files missing \
+             from that index were not searched."
+        )));
+    }
+    Err(TokenSaveError::Config {
+        message: format!(
+            "literal search reads the selected project's working tree, which has {checkout} \
+             checked out, not the selected branch {served}. Omit graph_branch to search the \
+             working tree, check out {served} there, or search without `literal` to query the \
+             index of {served}."
+        ),
+    })
+}
+
 /// Literal (exact-substring, case-sensitive) search over the source text of the
 /// project's indexed files.
 ///
@@ -794,6 +853,7 @@ async fn handle_literal_search(
     }
 
     let project_root = cg.project_root();
+    let checkout_note = selected_checkout_note(cg)?;
     let mut files = cg.get_all_files().await?;
     files.sort_by(|a, b| a.path.cmp(&b.path));
     // Every path the index holds a row for, captured *before* the caller's own
@@ -939,6 +999,9 @@ async fn handle_literal_search(
             );
         }
     }
+    if let (Some(note), Some(object)) = (&checkout_note, payload.as_object_mut()) {
+        object.insert("checkout_note".to_string(), json!(note));
+    }
     // A literal answer that scanned only part of the project must say so:
     // `count` otherwise reads as "these are all the occurrences" (#442).
     if let Some(unscanned) =
@@ -975,6 +1038,9 @@ async fn handle_literal_search(
         } else {
             format!("count: {}\n\n", matches.len())
         };
+        if let Some(note) = &checkout_note {
+            let _ = writeln!(text, "NOTE: {note}\n");
+        }
         for m in &matches {
             let file = m["file"].as_str().unwrap_or_default();
             let line = m["line"].as_u64().unwrap_or(0);

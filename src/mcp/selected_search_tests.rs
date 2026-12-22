@@ -1,0 +1,151 @@
+//! Searches of a project selected with `graph_root`: they must not write to it
+//! (tokensave-cli#1441) nor attribute its working tree to another branch
+//! (tokensave-cli#1440).
+#![allow(
+    clippy::expect_used,
+    reason = "test setup failures should abort the test"
+)]
+
+use std::path::Path;
+use std::process::Command;
+
+use super::*;
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(["-c", "core.hooksPath=", "-c", "commit.gpgsign=false"])
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+}
+
+fn commit(dir: &Path, source: &str) {
+    std::fs::write(dir.join("lib.rs"), source).expect("write source");
+    git(dir, &["add", "lib.rs"]);
+    git(dir, &["commit", "-q", "-m", "fixture"]);
+}
+
+/// A repository indexed on `main`, which declares `main_marker`.
+async fn indexed_repository() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("project");
+    git(dir.path(), &["init", "-q", "-b", "main"]);
+    commit(dir.path(), "pub fn main_marker() {}\n");
+    let cg = TokenSave::init(dir.path()).await.expect("init project");
+    cg.index_all().await.expect("index project");
+    cg.db().checkpoint().await.expect("checkpoint");
+    dir
+}
+
+/// Calls `tool` and returns the whole response as text, errors included.
+async fn call(server: &Arc<McpServer>, tool: &str, arguments: Value) -> String {
+    let request: JsonRpcRequest = serde_json::from_value(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": arguments }
+    }))
+    .expect("valid request");
+    let response = Box::pin(server.handle_request(&request))
+        .await
+        .expect("a response");
+    serde_json::to_string(&response).expect("serializable response")
+}
+
+fn fallback_files(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![crate::config::get_tokensave_dir(root)];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).expect("read state dir") {
+            let path = entry.expect("state entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.to_string_lossy().contains("search-fallback") {
+                found.push(path.display().to_string());
+            }
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn selected_searches_leave_no_fallback_state() {
+    let served = indexed_repository().await;
+    let other = indexed_repository().await;
+    let cg = TokenSave::open(served.path()).await.expect("open served");
+    let server = McpServer::new(cg, None).await;
+
+    let one = json!(other.path());
+    let both = json!([served.path(), other.path()]);
+    for query in ["main_marker", "missing_symbol"] {
+        for root in [&one, &both] {
+            for literal in [false, true] {
+                let args = json!({ "graph_root": root, "query": query, "literal": literal });
+                let text = call(&server, "tokensave_search", args).await;
+                assert_eq!(
+                    text.contains("main_marker"),
+                    query == "main_marker",
+                    "{text}"
+                );
+                assert!(!text.contains("One native grep"), "{text}");
+            }
+        }
+        let args = json!({ "graph_root": one, "queries": [query] });
+        call(&server, "tokensave_search_batch", args).await;
+    }
+    assert_eq!(fallback_files(other.path()), Vec::<String>::new());
+    assert_eq!(fallback_files(served.path()), Vec::<String>::new());
+
+    // The served graph keeps its grants.
+    let text = call(
+        &server,
+        "tokensave_search",
+        json!({ "query": "missing_symbol" }),
+    )
+    .await;
+    assert!(text.contains("One native grep"), "{text}");
+    assert!(!fallback_files(served.path()).is_empty());
+}
+
+#[tokio::test]
+async fn branch_selected_literal_search_refuses_another_checkout() {
+    let other = indexed_repository().await;
+    let root = other.path();
+    let served = indexed_repository().await;
+    let cg = TokenSave::open(served.path()).await.expect("open served");
+    let server = McpServer::new(cg, None).await;
+    let literal = |branch: Option<&str>| json!({ "graph_root": root, "graph_branch": branch, "query": "pub fn ", "literal": true });
+
+    let text = call(&server, "tokensave_search", literal(Some("main"))).await;
+    assert!(text.contains("main_marker"), "{text}");
+    assert!(!text.contains("NOTE:"), "{text}");
+
+    git(root, &["checkout", "-q", "--detach"]);
+    commit(root, "pub fn detached_only() {}\n");
+    let text = call(&server, "tokensave_search", literal(Some("main"))).await;
+    assert!(!text.contains("detached_only"), "{text}");
+    assert!(text.contains("a detached HEAD"), "{text}");
+    let batch = json!({ "graph_root": root, "graph_branch": "main", "queries": ["pub fn "], "literal": true });
+    let text = call(&server, "tokensave_search_batch", batch).await;
+    assert!(!text.contains("detached_only"), "{text}");
+
+    // Symbol search reads the index, so it still answers for the branch.
+    let symbols = json!({ "graph_root": root, "graph_branch": "main", "query": "main_marker" });
+    let text = call(&server, "tokensave_search", symbols).await;
+    assert!(text.contains("main_marker"), "{text}");
+
+    // Without a named branch the working tree is searched, and labelled.
+    let text = call(&server, "tokensave_search", literal(None)).await;
+    assert!(text.contains("detached_only"), "{text}");
+    assert!(
+        text.contains("NOTE: The matching text comes from"),
+        "{text}"
+    );
+
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    let text = call(&server, "tokensave_search", literal(Some("main"))).await;
+    assert!(!text.contains("detached_only"), "{text}");
+    assert!(text.contains("feature"), "{text}");
+}

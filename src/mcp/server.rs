@@ -5454,3 +5454,7 @@ mod index_build_tests {
 #[cfg(test)]
 #[path = "lifecycle_tests.rs"]
 mod lifecycle_tests;
+
+#[cfg(test)]
+#[path = "selected_search_tests.rs"]
+mod selected_search_tests;
