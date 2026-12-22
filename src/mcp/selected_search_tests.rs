@@ -89,7 +89,7 @@ async fn selected_searches_leave_no_fallback_state() {
                     query == "main_marker",
                     "{text}"
                 );
-                assert!(!text.contains("One native grep"), "{text}");
+                assert!(root == &both || !text.contains("One native grep"), "{text}");
             }
         }
         let args = json!({ "graph_root": one, "queries": [query] });
@@ -102,7 +102,8 @@ async fn selected_searches_leave_no_fallback_state() {
         );
     }
     assert_eq!(fallback_files(other.path()), Vec::<String>::new());
-    assert_eq!(fallback_files(served.path()), Vec::<String>::new());
+    // Its own miss counts, also as one member of a federated search.
+    assert_ne!(fallback_files(served.path()), Vec::<String>::new());
 
     // The served graph keeps its grants, also when the call names it.
     for args in [
@@ -196,6 +197,21 @@ async fn project_found_through_client_roots_keeps_its_grants() {
         let text = response.to_string();
         assert_eq!(text.contains("One native grep"), granted, "{text}");
     }
+    assert_ne!(fallback_files(&root), Vec::<String>::new());
+    assert_eq!(fallback_files(&elsewhere), Vec::<String>::new());
+
+    // A federated search records the miss of the client's project only.
+    for file in fallback_files(&root) {
+        std::fs::remove_file(file).expect("reset fallback state");
+    }
+    let server = McpServer::new_without_project(Vec::new()).await;
+    super::lifecycle_tests::call_with_client_roots(
+        &server,
+        &[&root],
+        "tokensave_search",
+        json!({ "graph_root": [root, elsewhere], "query": "missing_federated" }),
+    )
+    .await;
     assert_ne!(fallback_files(&root), Vec::<String>::new());
     assert_eq!(fallback_files(&elsewhere), Vec::<String>::new());
 }
