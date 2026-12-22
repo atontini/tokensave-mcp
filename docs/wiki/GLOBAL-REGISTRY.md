@@ -20,11 +20,17 @@ machine.
 - **Savings.** The server opens one `GlobalDb` and reuses it for the
   per-call accounting task; it records each call with `record_savings`.
   `sum_savings`, `savings_history` and `savings_by_tool` back the CLI's
-  reports.
+  reports and return zeros or empty lists on a read error. Use
+  `try_savings_history` and `try_savings_by_tool` when an unreadable ledger
+  must not look empty.
+- **Cleanup.** `delete_projects` is best-effort. `try_delete_projects` returns
+  the write error with the number of rows already deleted.
 - **Cost.** `insert_turn` and the per-agent `upsert_*_turn` functions store
   turns. Hosts can use `usage_history` for bounded UTC buckets, provider and
   model totals, and recorded savings-ledger calls by tool. The report keeps
   estimated costs and provider-reported costs in separate fields.
+  `usage_history_excluding` leaves out the turns of the named providers from
+  every aggregate.
 
 Project keys go through `normalize_project_key`, so every spelling of one
 directory shares a row: relative forms and trailing separators are resolved,
