@@ -140,6 +140,7 @@ pub(crate) fn collapse_worktree_roots(roots: Vec<PathBuf>) -> (Vec<PathBuf>, Vec
 /// the path is not in a git repository or git cannot be run.
 fn git_common_dir(root: &Path) -> Option<PathBuf> {
     let output = std::process::Command::new("git")
+        .stdin(std::process::Stdio::null())
         .args(["rev-parse", "--git-common-dir"])
         .current_dir(root)
         .output()

@@ -895,6 +895,7 @@ pub fn ast_grep_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
         std::process::Command::new("ast-grep")
+            .stdin(std::process::Stdio::null())
             .arg("--version")
             .output()
             .is_ok_and(|out| out.status.success())
