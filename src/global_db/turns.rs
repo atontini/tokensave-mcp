@@ -16,7 +16,8 @@ impl GlobalDb {
     /// creates, migrates or writes the database, and it reports a failed read
     /// or an invalid value instead of returning a shorter list. An absent
     /// database or `turns` table means that nothing is recorded. Columns that
-    /// a legacy database lacks take the defaults of their migration.
+    /// a legacy database lacks take the defaults of their migration. A negative
+    /// token count reads as 0, as in [`Self::nav_turns_since`].
     pub async fn read_nav_turns(db_path: &Path, since: u64) -> Result<Vec<(String, u64)>> {
         if !db_path.try_exists()? {
             return Ok(Vec::new());
@@ -29,12 +30,22 @@ impl GlobalDb {
             .await?;
         let conn = db.connect()?;
         conn.busy_timeout(constants::BUSY_TIMEOUT)?;
-        // One transaction, so that another process cannot migrate the table
-        // between the two reads and leave the query without its agent filter.
-        let snapshot = conn.transaction().await?;
-        let columns = Self::turns_columns(&snapshot).await?;
-        select_turns(&snapshot, &columns, since).await
+        read_turns(&conn, since, async || ()).await
     }
+}
+
+/// Reads the columns and the rows in one transaction, so that another process
+/// cannot migrate the table in between and leave the query without its agent
+/// filter. Tests use `between` to do just that.
+async fn read_turns(
+    conn: &Connection,
+    since: u64,
+    between: impl AsyncFnOnce(),
+) -> Result<Vec<(String, u64)>> {
+    let snapshot = conn.transaction().await?;
+    let columns = GlobalDb::turns_columns(&snapshot).await?;
+    between().await;
+    select_turns(&snapshot, &columns, since).await
 }
 
 async fn select_turns(
@@ -129,12 +140,13 @@ mod tests {
         conn.execute_batch(
             "ALTER TABLE turns ADD COLUMN agent TEXT NOT NULL DEFAULT 'claude';
              ALTER TABLE turns ADD COLUMN tool_result_tokens INTEGER NOT NULL DEFAULT 0;
-             INSERT INTO turns VALUES (6, 'Read', 'codex', 9), (7, 'Read', 'claude', 8);",
+             INSERT INTO turns VALUES (6, 'Read', 'codex', 9), (7, 'Read', 'claude', 8),
+                 (8, 'Glob', 'claude', -1);",
         )
         .await
         .unwrap();
         let turns = GlobalDb::read_nav_turns(&path, 6).await.unwrap();
-        assert_eq!(turns, [("Read".to_owned(), 8)]);
+        assert_eq!(turns, [("Read".to_owned(), 8), ("Glob".to_owned(), 0)]);
     }
 
     #[tokio::test]
@@ -171,16 +183,17 @@ mod tests {
             .await
             .unwrap();
         let reader = open(&path).await;
-        let snapshot = reader.transaction().await.unwrap();
-        let columns = GlobalDb::turns_columns(&snapshot).await.unwrap();
-        writer
-            .execute_batch(
-                "ALTER TABLE turns ADD COLUMN agent TEXT NOT NULL DEFAULT 'claude';
-                 INSERT INTO turns VALUES (2, 'Read', 'codex');",
-            )
-            .await
-            .unwrap();
-        let turns = select_turns(&snapshot, &columns, 0).await.unwrap();
+        let turns = read_turns(&reader, 0, async || {
+            writer
+                .execute_batch(
+                    "ALTER TABLE turns ADD COLUMN agent TEXT NOT NULL DEFAULT 'claude';
+                     INSERT INTO turns VALUES (2, 'Read', 'codex');",
+                )
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(turns, [("Read".to_owned(), 0)]);
     }
 }

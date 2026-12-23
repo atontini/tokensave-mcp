@@ -31,6 +31,10 @@ machine.
   estimated costs and provider-reported costs in separate fields.
   `usage_history_excluding` leaves out the turns of the named providers from
   every aggregate.
+  `read_nav_turns` reads the tools and result sizes of Claude Code turns without
+  creating or migrating the database, and reports a failed read. Prefer it to
+  `nav_turns_since`, which returns an empty list, when that must not look like
+  no recorded turns.
 
 Project keys go through `normalize_project_key`, so every spelling of one
 directory shares a row: relative forms and trailing separators are resolved,
