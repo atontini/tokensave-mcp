@@ -123,6 +123,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn both_readers_agree_on_a_current_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("global.db");
+        let db = GlobalDb::open_at(&path).await.unwrap();
+        for (timestamp, agent, tool, tokens) in [
+            (1, "claude", "Grep", 0),
+            (5, "claude", "Read", 12),
+            (6, "codex", "shell", 9),
+            (7, "claude", "Glob", 0),
+        ] {
+            let turn = crate::types::CostTurn {
+                message_id: tool.to_owned(),
+                project_hash: "test".to_owned(),
+                session_id: "fixture".to_owned(),
+                model: "demo".to_owned(),
+                timestamp,
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+                cost_usd: 0.0,
+                category: "test".to_owned(),
+                tool_names: tool.to_owned(),
+                agent: agent.to_owned(),
+                credits: None,
+            };
+            assert!(db.insert_turn(&turn).await);
+            assert_eq!(db.add_tool_result_tokens(tool, tokens).await, tokens > 0);
+        }
+        let mut turns = GlobalDb::read_nav_turns(&path, 5).await.unwrap();
+        turns.sort_unstable();
+        assert_eq!(turns, [("Glob".to_owned(), 0), ("Read".to_owned(), 12)]);
+        let mut existing = db.nav_turns_since(5).await;
+        existing.sort_unstable();
+        assert_eq!(turns, existing);
+    }
+
+    #[tokio::test]
     async fn legacy_tables_are_read_without_a_migration() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("global.db");
