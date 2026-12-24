@@ -5,6 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::mem;
+use std::slice;
 
 use serde_json::{json, Map, Value};
 
@@ -631,24 +633,11 @@ fn largest_fitting(
     best
 }
 
-/// The objects that hold a list of rows: every match, or the answer itself.
-fn row_holders<'a>(output: &'a mut Value) -> Vec<&'a mut Map<String, Value>> {
-    if output.get("matches").is_some_and(Value::is_array) {
-        let matches = output.get_mut("matches").and_then(Value::as_array_mut);
-        return matches
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_object_mut)
-            .collect();
-    }
-    output.as_object_mut().into_iter().collect()
-}
-
 /// Length of the longest list of rows and of the longest list inside a row.
 fn longest_lists(output: &Value, key: &str) -> (usize, usize) {
     let groups = match output.get("matches").and_then(Value::as_array) {
         Some(groups) => groups.as_slice(),
-        None => std::slice::from_ref(output),
+        None => slice::from_ref(output),
     };
     let (mut most_rows, mut longest_inner) = (0, 0);
     for rows in groups.iter().filter_map(|group| group.get(key)?.as_array()) {
@@ -664,41 +653,87 @@ fn longest_lists(output: &Value, key: &str) -> (usize, usize) {
 /// A copy of `output` with at most `keep` rows per match and `keep_inner`
 /// elements in each list inside a row, with the counts brought up to date.
 fn with_capped_rows(output: &Value, key: &str, keep: usize, keep_inner: usize) -> Value {
-    let mut capped = output.clone();
+    let Some(root) = output.as_object() else {
+        return output.clone();
+    };
+    let Some(groups) = root.get("matches").and_then(Value::as_array) else {
+        // An explicit `node_id`: the answer itself holds the rows.
+        let (mut capped, cut) = capped_group(root, key, keep, keep_inner);
+        if cut {
+            truncation::mark_truncated(&mut capped);
+        }
+        return Value::Object(capped);
+    };
     let mut any_cut = false;
-    for group in row_holders(&mut capped) {
-        let Some(rows) = group.get_mut(key).and_then(Value::as_array_mut) else {
+    let mut capped_groups = Vec::with_capacity(groups.len());
+    for group in groups {
+        let Some(group) = group.as_object() else {
+            capped_groups.push(group.clone());
             continue;
         };
-        let rows_cut = rows.len() > keep;
-        rows.truncate(keep);
-        let mut inner_cut = false;
-        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
-            inner_cut |= cap_lists(row, keep_inner);
-        }
-        if !rows_cut && !inner_cut {
-            continue;
-        }
-        any_cut = true;
-        let references = rows
-            .iter()
-            .filter_map(|row| row.get("references")?.as_array())
-            .map(Vec::len)
-            .sum::<usize>();
-        if rows_cut {
-            group.insert("count".to_string(), json!(keep));
-            group.insert("truncated".to_string(), json!(true));
-        }
-        if let Some(total) = group.get("reference_total").and_then(Value::as_u64) {
-            let truncated = (references as u64) < total;
-            group.insert("reference_count".to_string(), json!(references));
-            group.insert("references_truncated".to_string(), json!(truncated));
-        }
+        let (capped, cut) = capped_group(group, key, keep, keep_inner);
+        any_cut |= cut;
+        capped_groups.push(Value::Object(capped));
     }
-    if let Some(root) = capped.as_object_mut().filter(|_| any_cut) {
-        truncation::mark_truncated(root);
+    let mut capped = Map::new();
+    for (name, value) in root {
+        let value = if name == "matches" {
+            Value::Array(mem::take(&mut capped_groups))
+        } else {
+            value.clone()
+        };
+        capped.insert(name.clone(), value);
     }
-    capped
+    if any_cut {
+        truncation::mark_truncated(&mut capped);
+    }
+    Value::Object(capped)
+}
+
+/// A copy of one match for [`with_capped_rows`], and whether it was cut.
+/// Only the rows that stay are copied, since a match can have hundreds.
+fn capped_group(
+    group: &Map<String, Value>,
+    key: &str,
+    keep: usize,
+    keep_inner: usize,
+) -> (Map<String, Value>, bool) {
+    let Some(all_rows) = group.get(key).and_then(Value::as_array) else {
+        return (group.clone(), false);
+    };
+    let mut rows: Vec<Value> = all_rows.iter().take(keep).cloned().collect();
+    let rows_cut = rows.len() < all_rows.len();
+    let mut inner_cut = false;
+    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+        inner_cut |= cap_lists(row, keep_inner);
+    }
+    let shown = rows.len();
+    let references = rows
+        .iter()
+        .filter_map(|row| row.get("references")?.as_array())
+        .map(Vec::len)
+        .sum::<usize>();
+
+    let mut capped = Map::new();
+    for (name, value) in group {
+        let value = if name == key {
+            Value::Array(mem::take(&mut rows))
+        } else {
+            value.clone()
+        };
+        capped.insert(name.clone(), value);
+    }
+    if rows_cut {
+        capped.insert("count".to_string(), json!(shown));
+        capped.insert("truncated".to_string(), json!(true));
+    }
+    let reference_total = group.get("reference_total").and_then(Value::as_u64);
+    if let Some(total) = reference_total.filter(|_| rows_cut || inner_cut) {
+        let truncated = (references as u64) < total;
+        capped.insert("reference_count".to_string(), json!(references));
+        capped.insert("references_truncated".to_string(), json!(truncated));
+    }
+    (capped, rows_cut || inner_cut)
 }
 
 /// Caps every list of `row` at `keep` elements. Returns whether one was cut.

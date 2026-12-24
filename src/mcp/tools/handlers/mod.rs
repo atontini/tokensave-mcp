@@ -1231,8 +1231,8 @@ mod tests {
         });
         for limit in [1_500, 3_000, 10_000] {
             let v = cut_to(&payload, limit);
-            assert!(!v["matches"][0]["nodes"].as_array().unwrap().is_empty());
-            assert!(!v["unanswered"].as_array().unwrap().is_empty());
+            assert_ne!(v["matches"][0]["nodes"], json!([]));
+            assert_ne!(v["unanswered"], json!([]));
         }
     }
 
