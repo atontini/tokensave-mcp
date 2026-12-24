@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::errors::{Result, TokenSaveError};
-use crate::mcp::tools::ToolResult;
+use crate::mcp::tools::{rerender_json, ToolResult};
 use crate::tokensave::TokenSave;
 use crate::types::NodeKind;
 
@@ -620,7 +620,7 @@ fn rewrite_result_reference_ids(
             Ok(mut payload) => {
                 let changed = rewrite_reference_fields(&mut payload, confirmed, identity)
                     | rewrite_structured_read_body(&mut payload, confirmed, identity)?;
-                changed.then(|| serde_json::to_string_pretty(&payload).unwrap_or(text.clone()))
+                changed.then(|| rerender_json(&text, payload))
             }
             Err(_) => rewrite_context_seen_node_ids(&text, confirmed, identity)?,
         };
@@ -1456,6 +1456,47 @@ mod tests {
         );
         assert_eq!(result.value["_meta"]["tokensave"]["selected"], true);
         assert_eq!(result.value["_meta"]["tokensave"]["read_only"], true);
+    }
+
+    /// Longer ids can push an answer over the response limit, which is 15,000
+    /// bytes. What is dropped then has to be counted like in the first cut.
+    #[tokio::test]
+    async fn qualified_answers_stay_within_the_response_limit() {
+        const LIMIT: usize = 15_000;
+        let (_served, _graph, selected) = selected_graph(true).await;
+        let row =
+            |line: usize| json!({"node_id": RAW_ID, "line": line, "references": [{"line": line}]});
+        for rows in [10, 100, 135] {
+            let rows: Vec<Value> = (0..rows).map(row).collect();
+            let answer = json!({"matches": [{
+                "node_id": RAW_ID, "count": rows.len(), "total": 400, "truncated": true,
+                "callers": rows, "reference_count": rows.len(), "reference_total": 400,
+                "references_truncated": true,
+            }], "truncated": true, "omitted": 3});
+            for text in [
+                answer.to_string(),
+                serde_json::to_string_pretty(&answer).unwrap(),
+            ] {
+                let mut result = ToolResult {
+                    value: json!({ "content": [{ "type": "text", "text": text }] }),
+                    touched_files: vec![],
+                };
+                qualify_result(&selected, &mut result).await.unwrap();
+                let output = result.value["content"][1]["text"].as_str().unwrap();
+                assert!(output.len() <= LIMIT, "{} bytes", output.len());
+                if !text.contains('\n') {
+                    assert!(!output.contains('\n'), "a compact answer stays compact");
+                }
+                let output: Value = serde_json::from_str(output).unwrap();
+                let group = &output["matches"][0];
+                assert_eq!(group["node_id"], selected.identity.qualify(RAW_ID));
+                let shown = group["callers"].as_array().unwrap().len();
+                assert!(shown > 0);
+                assert_eq!(group["count"], shown);
+                assert_eq!(group["reference_count"], shown);
+                assert_eq!(output["omitted"], 3);
+            }
+        }
     }
 
     #[tokio::test]

@@ -25,8 +25,8 @@ use crate::graph::queries::GraphQueryManager;
 use crate::tokensave::TokenSave;
 use crate::types::{EdgeKind, NodeKind};
 
-use super::super::ToolResult;
-use super::{effective_path, file_arg, truncate_response, unique_file_paths};
+use super::super::{response_limit, ToolResult};
+use super::{effective_path, file_arg, truncate_response, truncation, unique_file_paths};
 
 // ---------------------------------------------------------------------------
 // Shared health computation helper
@@ -601,6 +601,39 @@ pub(super) async fn handle_runtime(cg: &TokenSave, _args: Value) -> Result<ToolR
     })
 }
 
+/// Renders the matrix format of `tokensave_dsm` in at most `limit` bytes.
+///
+/// `files` names the rows and columns of `matrix`, so when it does not fit,
+/// the files with the fewest edges, the last ones, leave both.
+fn matrix_response(files: &[String], matrix: &[Vec<u8>], limit: usize) -> String {
+    let leading = |keep: usize| {
+        let rows: Vec<&[u8]> = matrix[..keep].iter().map(|row| &row[..keep]).collect();
+        let mut output = serde_json::Map::new();
+        output.insert("files".to_string(), json!(files[..keep]));
+        output.insert("matrix".to_string(), json!(rows));
+        output.insert(
+            "note".to_string(),
+            json!(format!("Top {keep} files by edge count shown")),
+        );
+        if keep < files.len() {
+            truncation::add_count(&mut output, "omitted", files.len() - keep);
+            truncation::mark_truncated(&mut output);
+        }
+        Value::Object(output)
+    };
+    let complete = leading(files.len());
+    let formatted = serde_json::to_string_pretty(&complete).unwrap_or_default();
+    if formatted.len() <= limit {
+        return formatted;
+    }
+    let compact = complete.to_string();
+    if compact.len() <= limit {
+        return compact;
+    }
+    truncation::largest_fitting(files.len(), limit, leading)
+        .unwrap_or_else(|| super::truncate_response_to(&compact, limit))
+}
+
 /// Handles `tokensave_dsm` tool calls.
 pub(super) async fn handle_dsm(
     cg: &TokenSave,
@@ -715,11 +748,11 @@ pub(super) async fn handle_dsm(
                 }
             }
 
-            json!({
-                "files": short_names,
-                "matrix": matrix,
-                "note": format!("Top {} files by edge count shown", n),
-            })
+            let text = matrix_response(&short_names, &matrix, response_limit());
+            return Ok(ToolResult {
+                value: json!({ "content": [{ "type": "text", "text": text }] }),
+                touched_files: vec![],
+            });
         }
         _ => {
             // stats (default)
@@ -1506,4 +1539,49 @@ pub(super) async fn handle_session_end(
         }),
         touched_files: vec![],
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod matrix_tests {
+    use super::*;
+
+    /// `files` names the rows and columns, so all three lengths must agree.
+    #[tokio::test]
+    async fn oversized_matrix_keeps_files_rows_and_columns_together() {
+        const FILES: usize = 120;
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..FILES {
+            let next = (i + 1) % FILES;
+            std::fs::write(
+                tmp.path().join(format!("Class{i}.java")),
+                format!("class Class{i} {{ void only{i}() {{ only{next}(); }} }}\n"),
+            )
+            .unwrap();
+        }
+        let cg = TokenSave::init(tmp.path()).await.unwrap();
+        cg.index_all().await.unwrap();
+
+        for max_files in [5, 60, 200] {
+            let args = json!({ "format": "matrix", "max_files": max_files });
+            let result = handle_dsm(&cg, args, None).await.unwrap();
+            let text = result.value["content"][0]["text"].as_str().unwrap();
+            assert!(text.len() <= response_limit());
+            let output: Value = serde_json::from_str(text).unwrap();
+            let files = output["files"].as_array().unwrap().len();
+            let matrix = output["matrix"].as_array().unwrap();
+            assert_eq!(matrix.len(), files);
+            for row in matrix {
+                assert_eq!(row.as_array().unwrap().len(), files);
+            }
+            let selected = FILES.min(max_files);
+            if files < selected {
+                assert_eq!(output["truncated"], true);
+                assert_eq!(output["omitted"], selected - files);
+            } else {
+                assert!(output.get("truncated").is_none());
+            }
+            assert_eq!(files < selected, max_files == 200);
+        }
+    }
 }
