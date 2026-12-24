@@ -301,6 +301,30 @@ fn truncate_response_to(s: &str, limit: usize) -> String {
     format!("{}\n\n[... truncated at {} chars]", &s[..end], end)
 }
 
+/// Renders `payload`, the JSON answer `original` with other node ids, in the
+/// format of `original`, and cuts it again when the new ids made it too large.
+pub(crate) fn rerender_json(original: &str, payload: Value) -> String {
+    let limit = response_limit();
+    // A cut answer is compact and has no line break; others are indented.
+    if original.contains('\n') {
+        let formatted = serde_json::to_string_pretty(&payload).unwrap_or_default();
+        if formatted.len() <= limit {
+            return formatted;
+        }
+    }
+    let first_match = payload.pointer("/matches/0").unwrap_or(&payload);
+    let rows = ["callers", "callees", "nodes"]
+        .into_iter()
+        .find(|key| first_match.get(key).is_some_and(Value::is_array));
+    match rows {
+        Some(key) => symbol_target::refit_match_response(payload, key, limit),
+        None => {
+            let compact = payload.to_string();
+            truncation::truncate_json_to(&compact, limit).unwrap_or(compact)
+        }
+    }
+}
+
 /// Serializes a structured payload for a tool response without ever emitting
 /// text that has stopped being JSON.
 ///
@@ -1172,6 +1196,191 @@ mod tests {
         assert_eq!(v["truncated"], json!(true));
         assert!(v["truncation_hint"].is_string());
         v
+    }
+
+    /// Checks that `cut` is `original` with every loss counted next to it, or
+    /// returned as elements and bytes for the top level.
+    fn check_cut(original: &Value, cut: &Value, in_list: bool) -> (usize, usize) {
+        let (mut items, mut chars) = (0, 0);
+        match (original, cut) {
+            (Value::Object(original), Value::Object(cut)) => {
+                for (key, before) in original {
+                    if ["count", "truncated"].contains(&key.as_str()) {
+                        continue;
+                    }
+                    let after = &cut[key];
+                    let count = |suffix: &str| {
+                        cut.get(&format!("{key}{suffix}"))
+                            .map_or(0, |v| v.as_u64().unwrap()) as usize
+                    };
+                    let (lost_items, lost_chars) = match (before, after) {
+                        (Value::Array(all), Value::Array(kept)) => {
+                            for (index, (all, kept)) in all.iter().zip(kept).enumerate() {
+                                if let (Value::Array(all), Value::Array(kept)) = (all, kept) {
+                                    assert_eq!(all[..kept.len()], kept[..]);
+                                    let lost = all.len() - kept.len();
+                                    let marked = if index == 0 {
+                                        count("_first_omitted")
+                                    } else {
+                                        0
+                                    };
+                                    assert_eq!(lost, marked, "{key}");
+                                } else {
+                                    check_cut(all, kept, true);
+                                }
+                            }
+                            (all.len() - kept.len(), 0)
+                        }
+                        _ => check_cut(before, after, in_list),
+                    };
+                    if in_list {
+                        assert_eq!(count("_omitted"), lost_items, "{key}");
+                        assert_eq!(count("_omitted_chars"), lost_chars, "{key}");
+                    }
+                    items += lost_items;
+                    chars += lost_chars;
+                    if lost_items > 0 && original.contains_key("total") {
+                        assert_eq!(cut["count"], json!(after.as_array().unwrap().len()));
+                        assert_eq!(cut["truncated"], json!(true));
+                    }
+                }
+                if in_list {
+                    (0, 0)
+                } else {
+                    (items, chars)
+                }
+            }
+            (Value::String(all), Value::String(kept)) => {
+                assert!(all.starts_with(kept.as_str()));
+                (0, all.len() - kept.len())
+            }
+            _ => {
+                assert_eq!(original, cut);
+                (0, 0)
+            }
+        }
+    }
+
+    /// About 150 limits between `lowest` and `highest`, closest together at the
+    /// end, where little has to go.
+    fn many_limits(lowest: usize, highest: usize) -> impl Iterator<Item = usize> {
+        let near_end = highest.saturating_sub(40).max(lowest);
+        let step = 1 + (near_end - lowest) / 110;
+        (lowest..near_end).step_by(step).chain(near_end..highest)
+    }
+
+    /// Cuts `payload` to many limits from `lowest` and checks every count.
+    fn check_many_limits(payload: &Value, lowest: usize) {
+        let compact = payload.to_string();
+        for limit in many_limits(lowest, compact.len()) {
+            let v = cut_to(payload, limit);
+            assert!(v.get("error").is_none(), "limit {limit}: {v}");
+            let (items, chars) = check_cut(payload, &v, false);
+            let count = |key: &str| v.get(key).map_or(0, |v| v.as_u64().unwrap()) as usize;
+            assert_eq!(
+                (count("omitted"), count("omitted_chars")),
+                (items, chars),
+                "{limit}"
+            );
+        }
+        let s = serde_json::to_string_pretty(payload).unwrap();
+        assert_eq!(truncate_response_to(&s, compact.len()), compact);
+    }
+
+    #[test]
+    fn every_count_agrees_with_the_answer_at_many_limits() {
+        let group = |name: &str, rows: usize| {
+            let rows: Vec<Value> = (0..rows)
+                .map(|i| json!({"id": format!("function:{i}"), "via": ["a", "b", "c"]}))
+                .collect();
+            json!({
+                "name": name, "count": rows.len(), "total": 99, "truncated": false,
+                "callees": rows,
+            })
+        };
+        let payload = json!({
+            "matches": [group("a", 3), group("b", 30), group("c", 2)],
+            "body": "some words in a string\n".repeat(40),
+            "changes": {"files": ["x.rs", "y.rs", "z.rs"], "nodes": [group("d", 9)]},
+        });
+        check_many_limits(&payload, 1_100);
+    }
+
+    /// Cut element by element, a dependency cycle would look like a shorter
+    /// one. `omitted` counts whole cycles.
+    #[test]
+    fn inner_lists_stay_whole_or_go() {
+        let cycle = |id: usize, len: usize| -> Vec<String> {
+            (0..len)
+                .map(|i| format!("src/cycle_{id}/file_{i}.rs"))
+                .collect()
+        };
+        let cycles: Vec<_> = (0..20).map(|id| cycle(id, 10)).collect();
+        let payload = json!({"cycle_count": 20, "cycles": cycles});
+        check_many_limits(&payload, 700);
+
+        let v = cut_to(&payload, 2_000);
+        let kept = v["cycles"].as_array().unwrap();
+        assert!(kept.len() > 1);
+        assert!(kept
+            .iter()
+            .all(|cycle| cycle.as_array().unwrap().len() == 10));
+        assert_eq!(v["omitted"], json!(20 - kept.len()));
+
+        // The first one alone is too large: a part of it, clearly marked.
+        let payload = json!({"cycles": [cycle(0, 200), cycle(1, 2)]});
+        let v = cut_to(&payload, 2_000);
+        let kept = v["cycles"][0].as_array().unwrap().len();
+        assert!(kept > 10);
+        assert_eq!(v["cycles_first_omitted"], json!(200 - kept));
+        assert_eq!(v["omitted"], json!(1));
+        check_many_limits(&payload, 500);
+    }
+
+    /// Another element is only cut when each of its lists keeps something.
+    #[test]
+    fn later_elements_never_show_an_emptied_list() {
+        let groups: Vec<Value> = (0..6)
+            .map(|i| match_with_rows(&format!("M{i}"), 4))
+            .collect();
+        let payload = json!({ "matches": groups });
+        for limit in many_limits(1_200, payload.to_string().len()) {
+            let v = cut_to(&payload, limit);
+            for group in v["matches"].as_array().unwrap() {
+                assert_ne!(group["nodes"], json!([]), "limit {limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn counts_do_not_replace_fields_of_the_answer() {
+        let rows: Vec<Value> = (0..50).map(search_item).collect();
+        let payload = json!({"matches": [{
+            "nodes": rows, "nodes_omitted": "a field of the answer",
+            "calls": rows, "calls_omitted": 7,
+        }]});
+        let v = cut_to(&payload, 5_000);
+        let group = &v["matches"][0];
+        let kept = |key: &str| group[key].as_array().unwrap().len();
+        assert_eq!(group["nodes_omitted"], json!("a field of the answer"));
+        assert_eq!(group["_nodes_omitted"], json!(50 - kept("nodes")));
+        assert_eq!(group["calls_omitted"], json!(7 + 50 - kept("calls")));
+    }
+
+    #[test]
+    fn count_is_left_alone_when_it_could_describe_two_lists() {
+        let rows: Vec<Value> = (0..50).map(search_item).collect();
+        let payload = json!({"matches": [{
+            "count": 50, "total": 50, "truncated": false, "nodes": rows, "calls": rows,
+        }]});
+        let v = cut_to(&payload, 5_000);
+        let group = &v["matches"][0];
+        assert_eq!(group["count"], json!(50));
+        assert_eq!(group["truncated"], json!(true));
+        for key in ["nodes", "calls"] {
+            let kept = group[key].as_array().unwrap().len();
+            assert_eq!(group[format!("{key}_omitted")], json!(50 - kept));
+        }
     }
 
     fn match_with_rows(name: &str, rows: usize) -> Value {

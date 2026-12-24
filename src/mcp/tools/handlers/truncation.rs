@@ -7,9 +7,9 @@
 use serde_json::{json, Map, Value};
 
 /// Tells the agent how to get what a cut answer leaves out.
-const TRUNCATION_HINT: &str = "Cut to fit the response size. omitted, *_omitted and total \
-    count what is missing. To see more, narrow the request, for example to one node_id, \
-    a path or a smaller depth.";
+const TRUNCATION_HINT: &str = "Cut to fit the response size. omitted and *_omitted count what \
+    this cut dropped, total is the full count. To see more, ask for less at once: one node_id, \
+    a path, or a smaller depth, limit or max_matches.";
 
 /// Strings up to this many bytes, such as names, paths and node ids, are kept
 /// whole. Only the ones outside every list are cut, and only as a last resort.
@@ -17,6 +17,10 @@ const SHORT_STRING_BYTES: usize = 512;
 
 /// Suffix of the field that counts the elements dropped from a nested list.
 const OMITTED_SUFFIX: &str = "_omitted";
+
+/// Suffix of the field that counts the elements dropped from the first inner
+/// list of a list of lists.
+const FIRST_OMITTED_SUFFIX: &str = "_first_omitted";
 
 /// Suffix of the field that counts the bytes dropped from a nested string.
 const OMITTED_CHARS_SUFFIX: &str = "_omitted_chars";
@@ -31,15 +35,21 @@ const EMPTY_LEN: usize = 2;
 /// Whitespace goes first: a document that fits without it is complete. Then
 /// the fields of an object share the space. Small ones stay whole and the
 /// largest lists and strings are cut. A list keeps its leading elements, and
-/// the first element that does not fit is cut the same way when something of
-/// it can stay. A string is cut at its last line break (or whitespace) that
-/// fits. A list keeps at least a part of its first element as long as there
-/// is room for one in every list.
+/// an object that does not fit after them is cut the same way when each of
+/// its lists can keep an element. A string is cut at its last line break (or
+/// whitespace) that fits. A list keeps at least a part of its first element
+/// as long as there is room for one in every list.
+///
+/// A list inside a list has no place to say that it was cut, so it stays
+/// whole or goes (a dependency cycle, for example). Only the first one is cut
+/// when it is too large by itself, which `"<field>_first_omitted": N` reports
+/// next to the outer list.
 ///
 /// The top level of a cut document has `"truncated": true`, a hint, and
 /// `"omitted": N` (list elements dropped) and/or `"omitted_chars": N` (string
 /// bytes dropped) for the lists and strings outside every list. An object
-/// inside a list counts its own losses, as `"<field>_omitted": N`.
+/// inside a list counts its own losses, as `"<field>_omitted": N`. A count
+/// that is already there, from an earlier cut, is added to.
 ///
 /// A bare top-level array that has to be cut is wrapped as
 /// `{"results": [...], "truncated": true, "omitted": N}`, the same `results`
@@ -80,15 +90,58 @@ pub(super) fn truncate_json_to(s: &str, limit: usize) -> Option<String> {
 
 /// Marks the top level of an answer that lost something.
 pub(super) fn mark_truncated(root: &mut Map<String, Value>) {
-    root.insert("truncated".to_string(), json!(true));
+    // An object there already says what was cut, as `serialize_bounded_json`
+    // writes it.
+    if !root.get("truncated").is_some_and(Value::is_object) {
+        root.insert("truncated".to_string(), json!(true));
+    }
     root.insert("truncation_hint".to_string(), json!(TRUNCATION_HINT));
 }
 
 /// Counts on `object` the elements dropped from its list `key`.
 pub(super) fn mark_omitted(object: &mut Map<String, Value>, key: &str, omitted: usize) {
-    if omitted > 0 {
-        object.insert(format!("{key}{OMITTED_SUFFIX}"), json!(omitted));
+    add_count(object, &format!("{key}{OMITTED_SUFFIX}"), omitted);
+}
+
+/// Adds `count` to the marker `name` of `object`.
+pub(super) fn add_count(object: &mut Map<String, Value>, name: &str, count: usize) {
+    if count > 0 {
+        let name = free_marker_name(object, name);
+        let before = object.get(&name).and_then(Value::as_u64).unwrap_or(0);
+        object.insert(name, json!(before.saturating_add(count as u64)));
     }
+}
+
+/// `name`, with underscores in front while a field of the answer itself, which
+/// is not a count, has that name.
+fn free_marker_name(object: &Map<String, Value>, name: &str) -> String {
+    let mut name = name.to_string();
+    while object.get(&name).is_some_and(|value| !value.is_u64()) {
+        name.insert(0, '_');
+    }
+    name
+}
+
+/// The compact rendering of `candidate(keep)` for the largest `keep` in
+/// `1..=most` that takes at most `limit` bytes.
+pub(super) fn largest_fitting(
+    most: usize,
+    limit: usize,
+    candidate: impl Fn(usize) -> Value,
+) -> Option<String> {
+    let (mut low, mut high) = (1, most);
+    let mut best = None;
+    while low <= high {
+        let keep = low + (high - low) / 2;
+        let rendered = candidate(keep).to_string();
+        if rendered.len() <= limit {
+            best = Some(rendered);
+            low = keep + 1;
+        } else {
+            high = keep - 1;
+        }
+    }
+    best
 }
 
 /// How many leading elements of `items` fit in `budget` bytes as a list.
@@ -109,18 +162,13 @@ pub(super) fn serialized_len(value: &Value) -> usize {
     value.to_string().len()
 }
 
-/// What a cut dropped and no object has counted yet.
+/// What a cut dropped from one field.
 #[derive(Clone, Copy, Default)]
 struct Omitted {
     items: usize,
+    /// Elements of the first inner list of a list of lists.
+    first_items: usize,
     chars: usize,
-}
-
-impl Omitted {
-    fn add(&mut self, other: Self) {
-        self.items += other.items;
-        self.chars += other.chars;
-    }
 }
 
 struct Cutter {
@@ -138,14 +186,10 @@ impl Cutter {
         markers.insert("omitted_chars".to_string(), json!(usize::MAX));
         let budget = limit.checked_sub(serialized_len(&Value::Object(markers)))?;
 
-        let (mut cut, omitted) = self.cut_object(root, budget, false)?;
+        let (mut cut, omitted) = self.cut_object(root, budget, false, true)?;
         mark_truncated(&mut cut);
-        if omitted.items > 0 {
-            cut.insert("omitted".to_string(), json!(omitted.items));
-        }
-        if omitted.chars > 0 {
-            cut.insert("omitted_chars".to_string(), json!(omitted.chars));
-        }
+        add_count(&mut cut, "omitted", omitted.items);
+        add_count(&mut cut, "omitted_chars", omitted.chars);
         let rendered = Value::Object(cut).to_string();
         (rendered.len() <= limit).then_some(rendered)
     }
@@ -154,15 +198,22 @@ impl Cutter {
     /// `None` when even its smallest form is larger.
     ///
     /// `in_list` is true for an object inside a list, which counts its losses
-    /// itself. Otherwise they are returned for the top level.
+    /// itself. Otherwise they are returned for the top level. `may_empty`
+    /// allows lists that keep nothing when there is no room for an element
+    /// in each.
     fn cut_object(
         &self,
         object: &Map<String, Value>,
         budget: usize,
         in_list: bool,
+        may_empty: bool,
     ) -> Option<(Map<String, Value>, Omitted)> {
-        // Empty a list only when there is no room for one element in each.
-        let (minimums, mut spare) = [true, false].into_iter().find_map(|keep_first| {
+        let keep_first_options = if may_empty {
+            &[true, false][..]
+        } else {
+            &[true]
+        };
+        let (minimums, mut spare) = keep_first_options.iter().find_map(|&keep_first| {
             let minimums = self.minimum_field_lens(object, in_list, keep_first);
             let needed = object_len(object, &minimums);
             Some((minimums, budget.checked_sub(needed)?))
@@ -185,45 +236,52 @@ impl Cutter {
                 continue;
             }
             let (key, value) = fields[index];
-            let marker = if in_list { marker_len(key, value) } else { 0 };
+            let marker = marker_len(object, key, value, in_list);
             let (cut, omitted) = self.cut_value(value, share.saturating_sub(marker), in_list)?;
             spare = (spare + minimums[index]).saturating_sub(serialized_len(&cut) + marker);
             cut_fields[index] = Some((cut, omitted));
         }
 
-        let mut out = Map::new();
+        let mut out = object.clone();
         let mut unmarked = Omitted::default();
-        let mut markers = Map::new();
-        let mut counted_list = None;
+        let mut any_cut = false;
         for ((key, value), cut) in fields.into_iter().zip(cut_fields) {
             let Some((cut, omitted)) = cut else {
-                out.insert(key.clone(), value.clone());
                 continue;
             };
-            if in_list {
-                mark_omitted(&mut markers, key, omitted.items);
-                if omitted.chars > 0 {
-                    let marker = format!("{key}{OMITTED_CHARS_SUFFIX}");
-                    markers.insert(marker, json!(omitted.chars));
-                }
-            } else {
-                unmarked.add(omitted);
-            }
+            any_cut = true;
+            // `{count, total, <list>}`: `count` is what is shown.
             if let (Value::Array(before), Value::Array(after)) = (value, &cut) {
-                if object.get("count") == Some(&json!(before.len())) {
-                    counted_list = Some(after.len());
+                if object.contains_key("total") && is_counted_list(object, before.len()) {
+                    out.insert("count".to_string(), json!(after.len()));
                 }
             }
             out.insert(key.clone(), cut);
-        }
-        // `{count, total, truncated, <list>}`: `count` is what is shown.
-        if let (Some(shown), true) = (counted_list, object.contains_key("total")) {
-            out.insert("count".to_string(), json!(shown));
-            if object.contains_key("truncated") {
-                out.insert("truncated".to_string(), json!(true));
+            add_count(
+                &mut out,
+                &format!("{key}{FIRST_OMITTED_SUFFIX}"),
+                omitted.first_items,
+            );
+            // A list that already has a count at the top level keeps its own.
+            let marker = format!("{key}{OMITTED_SUFFIX}");
+            if in_list || object.get(&marker).is_some_and(Value::is_u64) {
+                add_count(&mut out, &marker, omitted.items);
+            } else {
+                unmarked.items += omitted.items;
+            }
+            if in_list {
+                add_count(
+                    &mut out,
+                    &format!("{key}{OMITTED_CHARS_SUFFIX}"),
+                    omitted.chars,
+                );
+            } else {
+                unmarked.chars += omitted.chars;
             }
         }
-        out.extend(markers);
+        if any_cut && object.get("truncated").is_some_and(Value::is_boolean) {
+            out.insert("truncated".to_string(), json!(true));
+        }
         Some((out, unmarked))
     }
 
@@ -236,14 +294,14 @@ impl Cutter {
                 Some((Value::Array(kept), omitted))
             }
             Value::Object(fields) => {
-                let (kept, omitted) = self.cut_object(fields, budget, in_list)?;
+                let (kept, omitted) = self.cut_object(fields, budget, in_list, true)?;
                 Some((Value::Object(kept), omitted))
             }
             Value::String(text) => {
                 let cut = string_cut(text, escaped_prefix(text, budget.saturating_sub(EMPTY_LEN)));
                 let omitted = Omitted {
-                    items: 0,
                     chars: text.len() - cut,
+                    ..Omitted::default()
                 };
                 Some((json!(text[..cut]), omitted))
             }
@@ -251,7 +309,8 @@ impl Cutter {
         }
     }
 
-    /// Keeps the leading elements that fit, the last of them possibly cut.
+    /// Keeps the leading elements that fit, the last of them possibly cut
+    /// when it can show that or when it is the only one.
     fn cut_list(&self, items: &[Value], budget: usize, in_list: bool) -> (Vec<Value>, Omitted) {
         let mut kept = Vec::new();
         let mut omitted = Omitted::default();
@@ -265,8 +324,8 @@ impl Cutter {
                 continue;
             }
             let room = budget.saturating_sub(used + comma);
-            if let Some((cut, lost)) = self.cut_element(item, room, in_list) {
-                omitted.add(lost);
+            if let Some((cut, lost)) = self.cut_element(item, room, in_list, kept.is_empty()) {
+                omitted = lost;
                 kept.push(cut);
             }
             break;
@@ -275,19 +334,30 @@ impl Cutter {
         (kept, omitted)
     }
 
-    /// Cuts a list element, or returns `None` when nothing of it would stay.
-    fn cut_element(&self, item: &Value, room: usize, in_list: bool) -> Option<(Value, Omitted)> {
+    /// Cuts a list element, or returns `None` when it has to go: nothing of
+    /// it would stay, or it is not the first and would look complete.
+    fn cut_element(
+        &self,
+        item: &Value,
+        room: usize,
+        in_list: bool,
+        is_first: bool,
+    ) -> Option<(Value, Omitted)> {
         match item {
             Value::Object(fields) => {
-                let (cut, omitted) = self.cut_object(fields, room, true)?;
+                let (cut, omitted) = self.cut_object(fields, room, true, is_first)?;
                 Some((Value::Object(cut), omitted))
             }
-            Value::Array(items) => {
-                let (cut, omitted) = self.cut_list(items, room, in_list);
-                (!cut.is_empty()).then_some((Value::Array(cut), omitted))
+            Value::Array(items) if is_first => {
+                let keep = leading_that_fit(items, room);
+                let omitted = Omitted {
+                    first_items: items.len() - keep,
+                    ..Omitted::default()
+                };
+                (keep > 0).then(|| (json!(items[..keep]), omitted))
             }
             // The bytes dropped from a string can only be counted at the top.
-            Value::String(text) if !in_list && text.len() > SHORT_STRING_BYTES => self
+            Value::String(text) if is_first && !in_list && text.len() > SHORT_STRING_BYTES => self
                 .cut_value(item, room, in_list)
                 .filter(|(cut, _)| cut.as_str().is_some_and(|text| !text.is_empty())),
             _ => None,
@@ -304,7 +374,7 @@ impl Cutter {
     ) -> Vec<usize> {
         let mut lens = Vec::with_capacity(object.len());
         for (key, value) in object {
-            let marker = if in_list { marker_len(key, value) } else { 0 };
+            let marker = marker_len(object, key, value, in_list);
             let full = serialized_len(value);
             lens.push(full.min(self.minimum_len(value, full, in_list, keep_first) + marker));
         }
@@ -317,9 +387,17 @@ impl Cutter {
             Value::Array(items) => {
                 let first = items.first().filter(|_| keep_first);
                 first.map_or(EMPTY_LEN, |item| {
-                    let item_len = serialized_len(item);
-                    let in_list = in_list || item.is_object();
-                    EMPTY_LEN + self.minimum_len(item, item_len, in_list, keep_first)
+                    let item_len = match item {
+                        // An inner list keeps whole elements only.
+                        Value::Array(inner) => inner
+                            .first()
+                            .map_or(EMPTY_LEN, |first| EMPTY_LEN + serialized_len(first)),
+                        _ => {
+                            let in_list = in_list || item.is_object();
+                            self.minimum_len(item, serialized_len(item), in_list, keep_first)
+                        }
+                    };
+                    EMPTY_LEN + item_len
                 })
             }
             Value::Object(fields) => object_len(
@@ -345,15 +423,38 @@ fn object_len(object: &Map<String, Value>, value_lens: &[usize]) -> usize {
     len
 }
 
-/// Most bytes that the marker of a cut field can take, with its comma.
-fn marker_len(key: &str, value: &Value) -> usize {
-    let (suffix, largest_count) = match value {
-        Value::Array(_) => (OMITTED_SUFFIX, serialized_len(value)),
-        Value::String(text) => (OMITTED_CHARS_SUFFIX, text.len()),
-        _ => return 0,
+/// Whether `count` of `object` describes its only list of `len` elements.
+fn is_counted_list(object: &Map<String, Value>, len: usize) -> bool {
+    let same_len = object
+        .values()
+        .filter_map(Value::as_array)
+        .filter(|list| list.len() == len);
+    object.get("count") == Some(&json!(len)) && same_len.count() == 1
+}
+
+/// Most bytes that the markers of a cut field can take, with their commas.
+fn marker_len(object: &Map<String, Value>, key: &str, value: &Value, in_list: bool) -> usize {
+    // No count is larger than the size of the field.
+    let digits = serialized_len(value).to_string().len();
+    let len = |suffix: &str| {
+        let name = free_marker_name(object, &format!("{key}{suffix}"));
+        let quotes_colon_comma = 4;
+        // An existing count can grow by one digit more than the new one.
+        escaped_len(&name) + quotes_colon_comma + digits + 1
     };
-    let quotes_colon_comma = 4;
-    escaped_len(key) + suffix.len() + quotes_colon_comma + largest_count.to_string().len()
+    match value {
+        Value::Array(items) => {
+            let own = if in_list { len(OMITTED_SUFFIX) } else { 0 };
+            let first_is_list = items.first().is_some_and(Value::is_array);
+            own + if first_is_list {
+                len(FIRST_OMITTED_SUFFIX)
+            } else {
+                0
+            }
+        }
+        Value::String(_) if in_list => len(OMITTED_CHARS_SUFFIX),
+        _ => 0,
+    }
 }
 
 /// Bytes that `c` takes in a JSON string.
