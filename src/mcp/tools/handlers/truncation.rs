@@ -387,15 +387,12 @@ impl Cutter {
             Value::Array(items) => {
                 let first = items.first().filter(|_| keep_first);
                 first.map_or(EMPTY_LEN, |item| {
-                    let item_len = match item {
+                    let item_len = if let Value::Array(inner) = item {
                         // An inner list keeps whole elements only.
-                        Value::Array(inner) => inner
-                            .first()
-                            .map_or(EMPTY_LEN, |first| EMPTY_LEN + serialized_len(first)),
-                        _ => {
-                            let in_list = in_list || item.is_object();
-                            self.minimum_len(item, serialized_len(item), in_list, keep_first)
-                        }
+                        EMPTY_LEN + inner.first().map_or(0, serialized_len)
+                    } else {
+                        let in_list = in_list || item.is_object();
+                        self.minimum_len(item, serialized_len(item), in_list, keep_first)
                     };
                     EMPTY_LEN + item_len
                 })

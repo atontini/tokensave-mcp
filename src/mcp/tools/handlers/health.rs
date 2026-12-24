@@ -1542,6 +1542,7 @@ pub(super) async fn handle_session_end(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod matrix_tests {
     use super::*;
 

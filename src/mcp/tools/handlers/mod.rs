@@ -316,13 +316,11 @@ pub(crate) fn rerender_json(original: &str, payload: Value) -> String {
     let rows = ["callers", "callees", "nodes"]
         .into_iter()
         .find(|key| first_match.get(key).is_some_and(Value::is_array));
-    match rows {
-        Some(key) => symbol_target::refit_match_response(payload, key, limit),
-        None => {
-            let compact = payload.to_string();
-            truncation::truncate_json_to(&compact, limit).unwrap_or(compact)
-        }
+    if let Some(key) = rows {
+        return symbol_target::refit_match_response(payload, key, limit);
     }
+    let compact = payload.to_string();
+    truncation::truncate_json_to(&compact, limit).unwrap_or(compact)
 }
 
 /// Serializes a structured payload for a tool response without ever emitting
