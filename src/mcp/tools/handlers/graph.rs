@@ -1941,10 +1941,10 @@ pub(super) async fn handle_callees(
         }
     };
 
-    let output = serde_json::to_string_pretty(&output).unwrap_or_default();
+    let output = symbol_target::bounded_match_response(output, "callees", super::response_limit());
     Ok(ToolResult {
         value: json!({
-            "content": [{ "type": "text", "text": truncate_response(&output) }]
+            "content": [{ "type": "text", "text": output }]
         }),
         touched_files,
     })
@@ -4067,5 +4067,51 @@ mod type_callees_tests {
         assert_eq!(body["count"], 0);
         assert_eq!(body["aggregated_from_members"], 1);
         assert!(body["note"].is_string(), "the empty result is explained");
+    }
+
+    /// #92: classes with a same-named method each, called from many places
+    /// and calling many methods, so that one match alone is over the limit.
+    #[tokio::test]
+    async fn oversized_symbol_answers_show_every_match() {
+        use std::fmt::Write as _;
+
+        const MATCHES: usize = 6;
+        const NEIGHBOURS: usize = 80;
+        let tmp = tempfile::tempdir().unwrap();
+        for class in 0..MATCHES {
+            let mut calls = String::new();
+            let mut methods = String::new();
+            for i in 0..NEIGHBOURS {
+                let _ = writeln!(calls, "        helper{class}Number{i}();");
+                let _ = writeln!(methods, "    void helper{class}Number{i}() {{}}");
+                let _ = writeln!(methods, "    void user{class}Number{i}() {{ target(); }}");
+            }
+            let source = format!(
+                "class Owner{class} {{\n    void target() {{\n{calls}    }}\n{methods}}}\n"
+            );
+            std::fs::write(tmp.path().join(format!("Owner{class}.java")), source).unwrap();
+        }
+        let cg = TokenSave::init(tmp.path()).await.unwrap();
+        cg.index_all().await.unwrap();
+
+        let args = json!({ "symbol": "target", "limit": 100, "max_matches": 20 });
+        let callers = handle_callers(&cg, args.clone(), None, None).await.unwrap();
+        let callees = handle_callees(&cg, args, None, None).await.unwrap();
+        for (key, result) in [("callers", callers), ("callees", callees)] {
+            let text = result.value["content"][0]["text"].as_str().unwrap();
+            assert!(text.len() <= crate::mcp::tools::MAX_RESPONSE_CHARS);
+            let output: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(output["match_count"], MATCHES);
+            assert_eq!(output["truncated"], true);
+            let matches = output["matches"].as_array().unwrap();
+            assert_eq!(matches.len(), MATCHES, "{key}");
+            for group in matches {
+                let rows = group[key].as_array().unwrap().len();
+                assert!(rows > 0, "{key}");
+                assert_eq!(group["count"], rows);
+                assert!(group["total"].as_u64().unwrap() >= NEIGHBOURS as u64);
+                assert_eq!(group["truncated"], true);
+            }
+        }
     }
 }

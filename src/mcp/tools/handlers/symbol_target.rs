@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 
 use serde_json::{json, Map, Value};
 
+use super::truncation;
 use crate::errors::{Result, TokenSaveError};
 use crate::tokensave::TokenSave;
 use crate::types::{Node, NodeKind};
@@ -21,6 +22,10 @@ const MAX_MATCHES_MAX: usize = 20;
 /// callees and impact (#669).
 pub(super) const RESULT_LIMIT_DEFAULT: usize = 50;
 const RESULT_LIMIT_MAX: usize = 500;
+
+/// Part of an oversized answer (one in this many bytes) that the headings of
+/// unanswered matches may always use.
+const UNANSWERED_SHARE: usize = 4;
 
 /// Search hits consulted to order several matches the way `tokensave_search`
 /// ranks them.
@@ -575,49 +580,47 @@ pub(super) fn capped_list(key: &str, mut items: Vec<Value>, limit: usize) -> Map
     m
 }
 
-/// Fits grouped graph results by limiting rows within each match first.
-pub(super) fn bounded_match_response(output: Value, key: &str, limit: usize) -> String {
+/// Fits the JSON answer of a traversal tool into `limit` bytes.
+///
+/// `key` names the list of rows in each entry of `matches`, or at the top
+/// level for an explicit `node_id`. Every match keeps the same number of
+/// leading rows, as many as fit. When not even one row per match fits, the
+/// `unanswered` headings yield space to the matches and the lists inside the
+/// rows are capped too. Only then are whole matches left out (#92).
+pub(super) fn bounded_match_response(mut output: Value, key: &str, limit: usize) -> String {
     let formatted = serde_json::to_string_pretty(&output).unwrap_or_default();
     if formatted.len() <= limit {
         return formatted;
     }
-    let Some(groups) = output.get("matches").and_then(Value::as_array) else {
-        return super::truncate_response_to(&formatted, limit);
-    };
-    let max_rows = groups
-        .iter()
-        .filter_map(|group| group.get(key)?.as_array().map(Vec::len))
-        .max()
-        .unwrap_or_default();
-    let mut low = 1;
-    let mut high = max_rows;
+    let (most_rows, longest_inner) = longest_lists(&output, key);
+    let fitted = largest_fitting(most_rows, limit, |keep| {
+        with_capped_rows(&output, key, keep, usize::MAX)
+    });
+    if let Some(fitted) = fitted {
+        return fitted;
+    }
+    shorten_unanswered(&mut output, limit);
+    let fitted = largest_fitting(most_rows.max(longest_inner), limit, |keep| {
+        with_capped_rows(&output, key, keep, keep)
+    });
+    fitted.unwrap_or_else(|| {
+        let smallest = with_capped_rows(&output, key, 1, 1);
+        super::truncate_response_to(&smallest.to_string(), limit)
+    })
+}
+
+/// The rendering of `candidate(keep)` for the largest `keep` in `1..=most`
+/// that takes at most `limit` bytes.
+fn largest_fitting(
+    most: usize,
+    limit: usize,
+    candidate: impl Fn(usize) -> Value,
+) -> Option<String> {
+    let (mut low, mut high) = (1, most);
     let mut best = None;
     while low <= high {
         let keep = low + (high - low) / 2;
-        let mut candidate = output.clone();
-        if let Some(groups) = candidate.get_mut("matches").and_then(Value::as_array_mut) {
-            for group in groups {
-                let Some(rows) = group.get_mut(key).and_then(Value::as_array_mut) else {
-                    continue;
-                };
-                if rows.len() <= keep {
-                    continue;
-                }
-                rows.truncate(keep);
-                let references = rows
-                    .iter()
-                    .filter_map(|row| row.get("references")?.as_array())
-                    .map(Vec::len)
-                    .sum::<usize>();
-                group["count"] = json!(keep);
-                group["truncated"] = json!(true);
-                if let Some(total) = group["reference_total"].as_u64() {
-                    group["reference_count"] = json!(references);
-                    group["references_truncated"] = json!((references as u64) < total);
-                }
-            }
-        }
-        let rendered = candidate.to_string();
+        let rendered = candidate(keep).to_string();
         if rendered.len() <= limit {
             best = Some(rendered);
             low = keep + 1;
@@ -625,7 +628,122 @@ pub(super) fn bounded_match_response(output: Value, key: &str, limit: usize) -> 
             high = keep - 1;
         }
     }
-    best.unwrap_or_else(|| super::truncate_response_to(&formatted, limit))
+    best
+}
+
+/// The objects that hold a list of rows: every match, or the answer itself.
+fn row_holders<'a>(output: &'a mut Value) -> Vec<&'a mut Map<String, Value>> {
+    if output.get("matches").is_some_and(Value::is_array) {
+        let matches = output.get_mut("matches").and_then(Value::as_array_mut);
+        return matches
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+            .collect();
+    }
+    output.as_object_mut().into_iter().collect()
+}
+
+/// Length of the longest list of rows and of the longest list inside a row.
+fn longest_lists(output: &Value, key: &str) -> (usize, usize) {
+    let groups = match output.get("matches").and_then(Value::as_array) {
+        Some(groups) => groups.as_slice(),
+        None => std::slice::from_ref(output),
+    };
+    let (mut most_rows, mut longest_inner) = (0, 0);
+    for rows in groups.iter().filter_map(|group| group.get(key)?.as_array()) {
+        most_rows = most_rows.max(rows.len());
+        for row in rows.iter().filter_map(Value::as_object) {
+            let inner = row.values().filter_map(Value::as_array).map(Vec::len);
+            longest_inner = longest_inner.max(inner.max().unwrap_or_default());
+        }
+    }
+    (most_rows, longest_inner)
+}
+
+/// A copy of `output` with at most `keep` rows per match and `keep_inner`
+/// elements in each list inside a row, with the counts brought up to date.
+fn with_capped_rows(output: &Value, key: &str, keep: usize, keep_inner: usize) -> Value {
+    let mut capped = output.clone();
+    let mut any_cut = false;
+    for group in row_holders(&mut capped) {
+        let Some(rows) = group.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let rows_cut = rows.len() > keep;
+        rows.truncate(keep);
+        let mut inner_cut = false;
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            inner_cut |= cap_lists(row, keep_inner);
+        }
+        if !rows_cut && !inner_cut {
+            continue;
+        }
+        any_cut = true;
+        let references = rows
+            .iter()
+            .filter_map(|row| row.get("references")?.as_array())
+            .map(Vec::len)
+            .sum::<usize>();
+        if rows_cut {
+            group.insert("count".to_string(), json!(keep));
+            group.insert("truncated".to_string(), json!(true));
+        }
+        if let Some(total) = group.get("reference_total").and_then(Value::as_u64) {
+            let truncated = (references as u64) < total;
+            group.insert("reference_count".to_string(), json!(references));
+            group.insert("references_truncated".to_string(), json!(truncated));
+        }
+    }
+    if let Some(root) = capped.as_object_mut().filter(|_| any_cut) {
+        truncation::mark_truncated(root);
+    }
+    capped
+}
+
+/// Caps every list of `row` at `keep` elements. Returns whether one was cut.
+fn cap_lists(row: &mut Map<String, Value>, keep: usize) -> bool {
+    let mut omitted = Vec::new();
+    for (key, value) in row.iter_mut() {
+        if let Some(items) = value.as_array_mut().filter(|items| items.len() > keep) {
+            omitted.push((key.clone(), items.len() - keep));
+            items.truncate(keep);
+        }
+    }
+    for (key, count) in &omitted {
+        truncation::mark_omitted(row, key, *count);
+    }
+    !omitted.is_empty()
+}
+
+/// Limits the headings of unanswered matches to the space that the answered
+/// ones leave, but at least to their share of `limit`.
+fn shorten_unanswered(output: &mut Value, limit: usize) {
+    let total_len = truncation::serialized_len(output);
+    let Some(root) = output.as_object_mut() else {
+        return;
+    };
+    let Some(Value::Array(mut headings)) = root.get("unanswered").cloned() else {
+        return;
+    };
+    let headings_len = truncation::serialized_len(&json!(headings));
+    let count = headings.len();
+    let budget_beside =
+        |others_len| (limit / UNANSWERED_SHARE).max(limit.saturating_sub(others_len));
+    if headings_len <= budget_beside(total_len - headings_len) {
+        return;
+    }
+    // Measure the rest with its markers, so they do not displace rows later.
+    truncation::mark_truncated(root);
+    truncation::mark_omitted(root, "unanswered", count);
+    root.insert("unanswered".to_string(), json!([]));
+    let others_len = truncation::serialized_len(&json!(root));
+    headings.truncate(truncation::leading_that_fit(
+        &headings,
+        budget_beside(others_len),
+    ));
+    truncation::mark_omitted(root, "unanswered", count - headings.len());
+    root.insert("unanswered".to_string(), Value::Array(headings));
 }
 
 #[cfg(test)]
@@ -655,5 +773,114 @@ mod tests {
             assert_eq!(group["total"], json!(items.len()));
             assert_eq!(group["truncated"], true);
         }
+    }
+
+    /// Matches shaped like those of `tokensave_callers`, with every caller
+    /// listing `references` call sites.
+    fn callers_output(matches: usize, callers: usize, references: usize) -> Value {
+        let group = |index: usize| {
+            let items = (0..callers)
+                .map(|row| {
+                    let sites: Vec<_> = (0..references)
+                        .map(|line| json!({"line": line, "status": "unresolved"}))
+                        .collect();
+                    json!({"node_id": format!("function:{row}"), "references": sites})
+                })
+                .collect();
+            let mut group = capped_list("callers", items, callers);
+            group.insert("node_id".to_string(), json!(format!("method:{index}")));
+            group.insert("reference_count".to_string(), json!(callers * references));
+            group.insert("reference_total".to_string(), json!(callers * references));
+            group.insert("references_truncated".to_string(), json!(false));
+            Value::Object(group)
+        };
+        let groups: Vec<_> = (0..matches).map(group).collect();
+        json!({"symbol": "new", "match_count": matches, "matches": groups})
+    }
+
+    fn bounded(output: &Value, limit: usize) -> Value {
+        let rendered = bounded_match_response(output.clone(), "callers", limit);
+        assert!(rendered.len() <= limit, "{} > {limit}", rendered.len());
+        let parsed: Value = serde_json::from_str(&rendered)
+            .unwrap_or_else(|error| panic!("invalid response: {error}"));
+        assert_eq!(parsed["truncated"], true);
+        assert!(parsed["truncation_hint"].is_string());
+        parsed
+    }
+
+    /// The number of callers and of their references that a group shows,
+    /// after a check of the counts it reports.
+    fn shown(group: &Value, total: usize) -> (usize, usize) {
+        let callers = group["callers"].as_array().map_or(&[][..], Vec::as_slice);
+        let references = callers
+            .iter()
+            .filter_map(|row| row["references"].as_array())
+            .map(Vec::len)
+            .sum();
+        assert_eq!(group["count"], json!(callers.len()));
+        assert_eq!(group["total"], json!(total));
+        assert_eq!(group["truncated"], json!(callers.len() < total));
+        assert_eq!(group["reference_count"], json!(references));
+        (callers.len(), references)
+    }
+
+    /// #92: one caller per match is still too much.
+    #[test]
+    fn oversized_rows_leave_every_match_with_a_caller() {
+        let parsed = bounded(&callers_output(20, 5, 100), 15_000);
+        let groups = parsed["matches"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(groups.len(), 20);
+        for group in groups {
+            let (callers, references) = shown(group, 5);
+            assert!(callers > 0 && references > 0);
+            assert_eq!(group["references_truncated"], true);
+            let row = &group["callers"][0];
+            let kept = row["references"].as_array().map_or(0, Vec::len);
+            assert_eq!(row["references_omitted"], json!(100 - kept));
+        }
+        assert!(parsed.get("omitted").is_none());
+    }
+
+    #[test]
+    fn matches_that_cannot_keep_one_caller_are_counted() {
+        let parsed = bounded(&callers_output(20, 5, 100), 3_000);
+        let groups = parsed["matches"].as_array().map_or(&[][..], Vec::as_slice);
+        assert!(groups.len() > 3 && groups.len() < 20);
+        for group in groups {
+            assert_eq!(shown(group, 5).0, 1);
+        }
+        assert_eq!(parsed["omitted"], json!(20 - groups.len()));
+    }
+
+    /// Headings of unanswered matches yield space to the answered match.
+    #[test]
+    fn unanswered_headings_do_not_displace_the_callers() {
+        let mut output = callers_output(1, 40, 1);
+        let headings: Vec<_> = (0..500)
+            .map(|index| json!({"node_id": format!("method:unanswered-{index}")}))
+            .collect();
+        output["unanswered"] = json!(headings);
+        let parsed = bounded(&output, 8_000);
+        assert_eq!(shown(&parsed["matches"][0], 40).0, 40);
+        let kept = parsed["unanswered"].as_array().map_or(0, Vec::len);
+        assert!(kept > 0);
+        assert_eq!(parsed["unanswered_omitted"], json!(500 - kept));
+    }
+
+    #[test]
+    fn answer_for_one_node_keeps_its_counts_correct() {
+        let output = callers_output(1, 50, 10)["matches"][0].clone();
+        let parsed = bounded(&output, 5_000);
+        let (callers, references) = shown(&parsed, 50);
+        assert!(callers > 0 && callers < 50);
+        assert_eq!(references, callers * 10);
+    }
+
+    #[test]
+    fn answer_at_the_exact_limit_is_unchanged() {
+        let output = callers_output(3, 5, 5);
+        let formatted = serde_json::to_string_pretty(&output).unwrap_or_default();
+        let limit = formatted.len();
+        assert_eq!(bounded_match_response(output, "callers", limit), formatted);
     }
 }

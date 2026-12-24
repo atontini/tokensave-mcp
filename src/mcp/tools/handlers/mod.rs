@@ -17,6 +17,7 @@ pub mod memory;
 pub mod receiver_type;
 pub mod redundancy;
 mod symbol_target;
+mod truncation;
 pub mod workflow;
 
 use std::collections::HashSet;
@@ -278,7 +279,7 @@ pub(crate) async fn sibling_note(
 /// that was never invalid (#499).
 ///
 /// A response that is a JSON document is never sliced: it is cut down
-/// structurally by [`truncate_json_to`] so it still parses (#673). Only text
+/// structurally by [`truncation::truncate_json_to`] so it still parses (#673). Only text
 /// that is not JSON gets the `[... truncated at N chars]` notice.
 pub(crate) fn truncate_response(s: &str) -> String {
     truncate_response_to(s, response_limit())
@@ -289,7 +290,7 @@ fn truncate_response_to(s: &str, limit: usize) -> String {
     if s.len() <= limit {
         return s.to_string();
     }
-    if let Some(json) = truncate_json_to(s, limit) {
+    if let Some(json) = truncation::truncate_json_to(s, limit) {
         return json;
     }
     // Find a valid UTF-8 character boundary at or before the limit
@@ -298,183 +299,6 @@ fn truncate_response_to(s: &str, limit: usize) -> String {
         end -= 1;
     }
     format!("{}\n\n[... truncated at {} chars]", &s[..end], end)
-}
-
-/// Cuts an oversized JSON document down to `limit` bytes while keeping it
-/// valid JSON (#673). Returns `None` when `s` is not a JSON object or array,
-/// so the caller falls back to plain text truncation.
-///
-/// The largest array or string reachable from the root through objects is
-/// shrunk first: an array loses whole trailing elements, a string is cut at
-/// its last line break (or whitespace) that fits, so a node id inside it is
-/// never split. If emptying that field is not enough, the next largest one
-/// is shrunk, and so on. The result records what was cut at the top level:
-/// `"truncated": true`, plus `"omitted": N` (array elements dropped) and/or
-/// `"omitted_chars": N` (string bytes dropped).
-///
-/// A bare top-level array is returned as-is when it fits. Only when it has
-/// to be cut is it wrapped as `{"results": [...], "truncated": true,
-/// "omitted": N}`, the same `results` key the empty-result sibling note
-/// uses, so a consumer checks for an object to detect a cut.
-///
-/// When nothing left can be shrunk and the document still does not fit (for
-/// example an object with thousands of scalar keys), a small JSON object
-/// describing the problem is returned instead.
-fn truncate_json_to(s: &str, limit: usize) -> Option<String> {
-    let trimmed = s.trim_start();
-    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
-        return None;
-    }
-    let parsed: Value = serde_json::from_str(s).ok()?;
-    let mut root = match parsed {
-        Value::Array(items) => json!({ "results": items }),
-        Value::Object(_) => parsed,
-        _ => return None,
-    };
-
-    let render = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_default();
-    let mut omitted_items = 0usize;
-    let mut omitted_chars = 0usize;
-    // Paths already shrunk to nothing; never picked again.
-    let mut exhausted: Vec<Vec<String>> = Vec::new();
-
-    while let Some(path) = largest_shrinkable(&root, &exhausted) {
-        let field = value_at(&root, &path).cloned().unwrap_or(Value::Null);
-        // Try every cut size on a scratch copy; binary search for the
-        // largest that fits.
-        let attempt = |keep: usize, root: &mut Value| -> (usize, usize) {
-            let (shrunk, items, chars) = match &field {
-                Value::Array(arr) => {
-                    let keep = keep.min(arr.len());
-                    (Value::Array(arr[..keep].to_vec()), arr.len() - keep, 0)
-                }
-                Value::String(text) => {
-                    let cut = string_cut(text, keep);
-                    (Value::String(text[..cut].to_string()), 0, text.len() - cut)
-                }
-                other => (other.clone(), 0, 0),
-            };
-            if let Some(slot) = value_at_mut(root, &path) {
-                *slot = shrunk;
-            }
-            set_truncation_markers(root, omitted_items + items, omitted_chars + chars);
-            (items, chars)
-        };
-        let full_len = match &field {
-            Value::Array(arr) => arr.len(),
-            Value::String(text) => text.len(),
-            _ => 0,
-        };
-
-        // Largest `keep` in [0, full_len) whose rendering fits.
-        let (mut lo, mut hi) = (0usize, full_len);
-        let mut best: Option<usize> = None;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let mut scratch = root.clone();
-            attempt(mid, &mut scratch);
-            if render(&scratch).len() <= limit {
-                best = Some(mid);
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-
-        if let Some(keep) = best {
-            attempt(keep, &mut root);
-            return Some(render(&root));
-        }
-        let (items, chars) = attempt(0, &mut root);
-        omitted_items += items;
-        omitted_chars += chars;
-        exhausted.push(path);
-    }
-
-    let note = json!({
-        "truncated": true,
-        "error": "JSON result exceeds the response limit even with every list and string emptied; narrow the request",
-        "limit_chars": limit,
-    });
-    Some(render(&note))
-}
-
-/// Byte offset at which to cut `text` so at most `max` bytes remain, preferring
-/// the end of a line, then whitespace, then any character boundary.
-fn string_cut(text: &str, max: usize) -> usize {
-    if max >= text.len() {
-        return text.len();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let head = &text[..end];
-    if let Some(i) = head.rfind('\n') {
-        return i + 1;
-    }
-    if let Some(i) = head.rfind(char::is_whitespace) {
-        return i;
-    }
-    end
-}
-
-/// Sets `truncated`/`omitted`/`omitted_chars` on the root object.
-fn set_truncation_markers(root: &mut Value, omitted_items: usize, omitted_chars: usize) {
-    let Some(map) = root.as_object_mut() else {
-        return;
-    };
-    map.insert("truncated".to_string(), Value::Bool(true));
-    if omitted_items > 0 {
-        map.insert("omitted".to_string(), json!(omitted_items));
-    }
-    if omitted_chars > 0 {
-        map.insert("omitted_chars".to_string(), json!(omitted_chars));
-    }
-}
-
-/// Path (object keys from the root) of the non-empty array or string with the
-/// largest serialized size, reached through objects only, skipping
-/// `exhausted` paths and the truncation markers themselves.
-fn largest_shrinkable(root: &Value, exhausted: &[Vec<String>]) -> Option<Vec<String>> {
-    fn walk(
-        v: &Value,
-        path: &mut Vec<String>,
-        exhausted: &[Vec<String>],
-        best: &mut Option<(usize, Vec<String>)>,
-    ) {
-        let Some(map) = v.as_object() else {
-            return;
-        };
-        for (key, child) in map {
-            path.push(key.clone());
-            let shrinkable = match child {
-                Value::Array(a) => !a.is_empty(),
-                Value::String(s) => !s.is_empty(),
-                _ => false,
-            };
-            if shrinkable && !exhausted.contains(path) {
-                let size = serde_json::to_string(child).map_or(0, |s| s.len());
-                if best.as_ref().is_none_or(|(b, _)| size > *b) {
-                    *best = Some((size, path.clone()));
-                }
-            } else if child.is_object() {
-                walk(child, path, exhausted, best);
-            }
-            path.pop();
-        }
-    }
-    let mut best = None;
-    walk(root, &mut Vec::new(), exhausted, &mut best);
-    best.map(|(_, path)| path)
-}
-
-fn value_at<'a>(root: &'a Value, path: &[String]) -> Option<&'a Value> {
-    path.iter().try_fold(root, |cur, key| cur.get(key))
-}
-
-fn value_at_mut<'a>(root: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
-    path.iter().try_fold(root, |cur, key| cur.get_mut(key))
 }
 
 /// Serializes a structured payload for a tool response without ever emitting
@@ -1338,6 +1162,157 @@ mod tests {
             body.len() - kept.len()
         );
         assert!(v.get("omitted").is_none());
+    }
+
+    /// Cuts `payload` to `limit` and checks what every cut answer promises.
+    fn cut_to(payload: &Value, limit: usize) -> Value {
+        let out = truncate_response_to(&serde_json::to_string_pretty(payload).unwrap(), limit);
+        assert!(out.len() <= limit, "{} > {limit}", out.len());
+        let v: Value = serde_json::from_str(&out).expect("cut output must parse");
+        assert_eq!(v["truncated"], json!(true));
+        assert!(v["truncation_hint"].is_string());
+        v
+    }
+
+    fn match_with_rows(name: &str, rows: usize) -> Value {
+        let rows: Vec<Value> = (0..rows).map(search_item).collect();
+        json!({"qualified_name": name, "node_id": format!("method:{name}"), "nodes": rows})
+    }
+
+    /// #92: the first element alone is over the limit.
+    #[test]
+    fn oversized_first_element_is_shortened_instead_of_dropped() {
+        let payload = json!({"symbol": "new", "matches": [match_with_rows("A::new", 100)]});
+        let v = cut_to(&payload, 5_000);
+        let group = &v["matches"][0];
+        let kept = group["nodes"].as_array().unwrap();
+        assert!(kept.len() > 5, "kept {}", kept.len());
+        assert_eq!(group["node_id"], json!("method:A::new"));
+        assert_eq!(kept.last(), Some(&search_item(kept.len() - 1)));
+        assert_eq!(group["nodes_omitted"], json!(100 - kept.len()));
+        assert!(v.get("omitted").is_none(), "no whole match was dropped");
+    }
+
+    #[test]
+    fn element_that_does_not_fit_is_shortened_after_whole_ones() {
+        let first = match_with_rows("A::new", 2);
+        let payload = json!({"matches": [
+            first, match_with_rows("B::new", 100), match_with_rows("C::new", 1),
+        ]});
+        let v = cut_to(&payload, 5_000);
+        assert_eq!(v["matches"][0], first);
+        let kept = v["matches"][1]["nodes"].as_array().unwrap().len();
+        assert!(kept > 1);
+        assert_eq!(v["matches"][1]["nodes_omitted"], json!(100 - kept));
+        assert_eq!(v["matches"].as_array().unwrap().len(), 2);
+        assert_eq!(v["omitted"], json!(1));
+    }
+
+    #[test]
+    fn counts_of_a_shortened_nested_list_match_it() {
+        let rows: Vec<Value> = (0..100).map(search_item).collect();
+        let group = json!({"count": 100, "total": 250, "truncated": false, "callees": rows});
+        let v = cut_to(&json!({"matches": [group]}), 5_000);
+        let group = &v["matches"][0];
+        let kept = group["callees"].as_array().unwrap().len();
+        assert!(kept > 0 && kept < 100);
+        assert_eq!(group["count"], json!(kept));
+        assert_eq!(group["total"], json!(250));
+        assert_eq!(group["truncated"], json!(true));
+    }
+
+    /// Two lists of nearly the same size: neither may use up the space.
+    #[test]
+    fn no_list_is_emptied_while_each_has_room_for_an_element() {
+        let rows: Vec<Value> = (0..40).map(search_item).collect();
+        let payload = json!({
+            "matches": [match_with_rows("A::new", 40)],
+            "unanswered": rows,
+        });
+        for limit in [1_500, 3_000, 10_000] {
+            let v = cut_to(&payload, limit);
+            assert!(!v["matches"][0]["nodes"].as_array().unwrap().is_empty());
+            assert!(!v["unanswered"].as_array().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn document_at_the_exact_limit_is_unchanged() {
+        let payload = json!({"matches": [match_with_rows("A::new", 5)]});
+        let s = serde_json::to_string_pretty(&payload).unwrap();
+        assert_eq!(truncate_response_to(&s, s.len()), s);
+
+        // One byte less and only the whitespace goes: nothing is lost.
+        let compact = payload.to_string();
+        assert_eq!(truncate_response_to(&s, s.len() - 1), compact);
+        assert_eq!(truncate_response_to(&s, compact.len()), compact);
+
+        let v = cut_to(&payload, compact.len() - 1);
+        assert_eq!(v["matches"][0]["nodes_omitted"], json!(1));
+    }
+
+    /// Every limit gives valid JSON within it, whatever the cut falls on.
+    #[test]
+    fn unicode_and_escapes_survive_every_cut() {
+        let text = "è\u{1F980}\"\\\u{1}\t日本".repeat(60);
+        let payload = json!({
+            "sym\"bol": "日本",
+            "matches": [{"näme": "Größe", "callers": [
+                {"file": "src/日本.rs", "note": text}, {"file": "src/🦀.rs", "note": "ü"},
+            ]}],
+            "body": text,
+        });
+        let full = payload.to_string().len();
+        for limit in 600..full {
+            let v = cut_to(&payload, limit);
+            assert!(text.starts_with(v["body"].as_str().unwrap()));
+            assert_eq!(v["sym\"bol"], json!("日本"));
+        }
+    }
+
+    #[test]
+    fn deeply_nested_lists_are_shortened_at_the_bottom() {
+        let mut payload = json!((0..2_000).collect::<Vec<_>>());
+        for _ in 0..40 {
+            payload = json!([{"child": payload}]);
+        }
+        let v = cut_to(&json!({ "tree": payload }), 3_000);
+        let mut cursor = &v["tree"];
+        for _ in 0..40 {
+            cursor = &cursor[0]["child"];
+        }
+        assert!(cursor.as_array().unwrap().len() > 100);
+    }
+
+    #[test]
+    fn huge_string_inside_a_list_is_shortened() {
+        let payload = json!({"results": [{"id": "a", "body": "line of code\n".repeat(2_000)}]});
+        let v = cut_to(&payload, 2_000);
+        let body = v["results"][0]["body"].as_str().unwrap();
+        assert!(body.len() > 1_000 && body.ends_with('\n'));
+        assert_eq!(v["results"][0]["id"], json!("a"));
+        assert_eq!(
+            v["results"][0]["body_omitted_chars"],
+            json!(2_000 * "line of code\n".len() - body.len())
+        );
+    }
+
+    #[test]
+    fn many_small_lists_share_the_space() {
+        let files: serde_json::Map<String, Value> = (0..300)
+            .map(|i| {
+                (
+                    format!("src/file_{i}.rs"),
+                    json!([format!("test_{i}_{}", "x".repeat(60))]),
+                )
+            })
+            .collect();
+        let v = cut_to(&json!({ "files": files }), 15_000);
+        let files = v["files"].as_object().unwrap();
+        assert_eq!(files.len(), 300);
+        let kept = files.values().filter(|tests| tests[0].is_string()).count();
+        assert!(kept > 50, "kept {kept}");
+        assert_eq!(v["omitted"], json!(300 - kept));
     }
 
     #[test]
