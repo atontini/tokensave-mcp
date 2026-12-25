@@ -301,21 +301,26 @@ async fn indexed_repo_with_shared_path(marker: &str) -> tempfile::TempDir {
 async fn federated_search_and_files_identify_graph_root_and_preserve_single_root() {
     let repo_a = indexed_repo_with_shared_path("alpha_marker").await;
     let repo_b = indexed_repo_with_shared_path("beta_marker").await;
-    let root_a = repo_a
+    let raw_root_a = repo_a
         .path()
         .canonicalize()
         .expect("canonical root_a")
         .to_string_lossy()
         .into_owned();
-    let root_b = repo_b
+    let raw_root_b = repo_b
         .path()
         .canonicalize()
         .expect("canonical root_b")
         .to_string_lossy()
         .into_owned();
+    // Match `graph_scope::open_selected_graph`, which strips the Windows
+    // verbatim `\\?\` prefix when emitting `graph_root` provenance while
+    // keeping canonical symlink resolution (e.g., `/private/var/...` on macOS).
+    let root_a = crate::mcp::graph_scope::normalize_provenance_path(&raw_root_a);
+    let root_b = crate::mcp::graph_scope::normalize_provenance_path(&raw_root_b);
     let cg = TokenSave::open(repo_a.path()).await.expect("open repo_a");
     let server = McpServer::new(cg, None).await;
-    let both = json!([root_a, root_b]);
+    let both = json!([raw_root_a, raw_root_b]);
 
     // Multi-root symbol search in JSON format (with ids).
     let response = call_json(

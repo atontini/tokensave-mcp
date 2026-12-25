@@ -852,7 +852,9 @@ fn config_error(message: impl Into<String>) -> TokenSaveError {
     }
 }
 
-fn normalize_provenance_path(path: &str) -> String {
+/// Strips Windows verbatim prefixes (`\\?\` and `\\?\UNC\`) so emitted
+/// `graph_root` provenance matches normal filesystem paths.
+pub(crate) fn normalize_provenance_path(path: &str) -> String {
     if let Some(path) = path.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{path}");
     }
