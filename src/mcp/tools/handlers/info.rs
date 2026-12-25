@@ -12,7 +12,9 @@ use crate::errors::{Result, TokenSaveError};
 use crate::tokensave::TokenSave;
 use crate::types::{FileKind, NodeKind, Visibility};
 
-use super::super::read_parameters::{END, END_LINE, START, START_LINE};
+use super::super::read_parameters::{
+    END, END_LINE, FILE, FILE_PATH, LIMIT, OFFSET, PATH, START, START_LINE,
+};
 use super::super::ToolResult;
 use super::symbol_target::{
     self, body_kind_preference, display_qualified_name, member_path_segments, resolve_symbol_nodes,
@@ -1627,30 +1629,80 @@ fn line_number(value: &Value) -> Option<u32> {
     }
 }
 
-fn normalize_read_range_aliases(parameters: &mut serde_json::Map<String, Value>) -> Result<()> {
-    for (canonical, alias) in [(START, START_LINE), (END, END_LINE)] {
+/// Parameter spellings that supplied the normalized read range bounds.
+struct ReadRangeNames {
+    start: &'static str,
+    end: &'static str,
+}
+
+fn line_values_match(left: &Value, right: &Value) -> bool {
+    left == right || line_number(left).is_some_and(|number| line_number(right) == Some(number))
+}
+
+fn normalize_alias_group(
+    parameters: &mut serde_json::Map<String, Value>,
+    canonical: &'static str,
+    aliases: &[&'static str],
+    values_match: impl Fn(&Value, &Value) -> bool,
+    guidance: &str,
+) -> Result<&'static str> {
+    let mut source = canonical;
+    for &alias in aliases {
         let Some(alias_value) = parameters.remove(alias) else {
             continue;
         };
-        if let Some(value) = parameters.get(canonical) {
-            if value != &alias_value
-                && line_number(value).is_none_or(|number| line_number(&alias_value) != Some(number))
-            {
+        match parameters.get(canonical) {
+            Some(value) if !values_match(value, &alias_value) => {
                 return Err(TokenSaveError::Config {
                     message: format!(
-                        "conflicting tokensave_read parameters '{canonical}' and '{alias}'; provide matching line numbers or use only one spelling"
+                        "conflicting tokensave_read parameters '{source}' and '{alias}'; {guidance}"
                     ),
                 });
             }
-        } else {
-            parameters.insert(canonical.to_string(), alias_value);
+            Some(_) => {}
+            None => {
+                parameters.insert(canonical.to_string(), alias_value);
+                source = alias;
+            }
         }
     }
-    Ok(())
+    Ok(source)
 }
 
-/// Reads the normalized range from `lines: "A-B"` or `start` and optional `end`.
-fn read_line_range(args: &Value) -> Result<crate::context::read_modes::LineRange> {
+fn normalize_read_aliases(
+    parameters: &mut serde_json::Map<String, Value>,
+) -> Result<ReadRangeNames> {
+    normalize_alias_group(
+        parameters,
+        FILE,
+        &[PATH, FILE_PATH],
+        PartialEq::eq,
+        "provide matching paths or use only one spelling",
+    )?;
+    let start = normalize_alias_group(
+        parameters,
+        START,
+        &[START_LINE, OFFSET],
+        line_values_match,
+        "provide matching line numbers or use only one spelling",
+    )?;
+    let end = normalize_alias_group(
+        parameters,
+        END,
+        &[END_LINE],
+        line_values_match,
+        "provide matching line numbers or use only one spelling",
+    )?;
+    Ok(ReadRangeNames { start, end })
+}
+
+/// Reads the normalized range from `lines: "A-B"`, `start` (or aliases
+/// `start_line`/`offset`), optional `end` (or `end_line`), and optional
+/// `limit` (line count from the effective `start`, defaulting to line 1).
+fn read_line_range(
+    args: &Value,
+    names: &ReadRangeNames,
+) -> Result<crate::context::read_modes::LineRange> {
     use crate::context::read_modes::LineRange;
 
     if let Some(raw) = args.get("lines").and_then(|v| v.as_str()) {
@@ -1658,28 +1710,77 @@ fn read_line_range(args: &Value) -> Result<crate::context::read_modes::LineRange
             message: format!("invalid 'lines' value '{raw}'; expected 'A' or 'A-B'"),
         });
     }
-    let Some(start_value) = args.get(START) else {
+    let start_value = args.get(START);
+    let end_value = args.get(END);
+    let limit_value = args.get(LIMIT);
+    if start_value.is_none() && limit_value.is_none() {
         return Err(TokenSaveError::Config {
             message: format!(
-                "mode='lines' requires 'lines' (e.g. '120-180') or '{START}'/'{END}' (aliases '{START_LINE}'/'{END_LINE}')"
+                "mode='lines' requires 'lines' (e.g. '120-180'), '{START}'/'{END}' \
+                 (aliases '{START_LINE}'/'{OFFSET}'/'{END_LINE}'), or '{LIMIT}'"
             ),
         });
-    };
-    let end_value = args.get(END);
-    let invalid = || {
-        TokenSaveError::Config {
-        message: format!(
-            "invalid 'start'/'end' values {start_value}/{}; expected 1-based line numbers with end >= start",
-            end_value.map_or_else(|| "<end of file>".to_string(), Value::to_string)
-        ),
     }
+    let invalid = || {
+        let start_text = start_value.map_or_else(|| "1".to_string(), Value::to_string);
+        let end_text = end_value.map_or_else(|| "<end of file>".to_string(), Value::to_string);
+        TokenSaveError::Config {
+            message: format!(
+                "invalid '{START}'/'{END}' values {start_text}/{end_text}; \
+                 expected 1-based line numbers with end >= start"
+            ),
+        }
     };
-    let start = line_number(start_value)
-        .filter(|&s| s > 0)
-        .ok_or_else(invalid)?;
-    let end = match end_value {
-        Some(v) => line_number(v).filter(|&e| e >= start).ok_or_else(invalid)?,
-        None => u32::MAX,
+    let start = match start_value {
+        Some(value) => line_number(value).filter(|&s| s > 0).ok_or_else(invalid)?,
+        None => 1,
+    };
+    let explicit_end = match end_value {
+        Some(value) => Some(
+            line_number(value)
+                .filter(|&e| e >= start)
+                .ok_or_else(invalid)?,
+        ),
+        None => None,
+    };
+    let limit_end = match limit_value {
+        Some(value) => {
+            let limit =
+                line_number(value)
+                    .filter(|&l| l > 0)
+                    .ok_or_else(|| TokenSaveError::Config {
+                        message: format!(
+                            "invalid '{LIMIT}' value {value}; expected a positive line count"
+                        ),
+                    })?;
+            let computed = limit
+                .checked_sub(1)
+                .and_then(|extra| start.checked_add(extra))
+                .ok_or_else(|| TokenSaveError::Config {
+                    message: format!(
+                        "invalid '{}'/'{LIMIT}' values {start}/{limit}; end line exceeds maximum line number ({})",
+                        names.start,
+                        u32::MAX
+                    ),
+                })?;
+            Some((limit, computed))
+        }
+        None => None,
+    };
+    let end = match (explicit_end, limit_end) {
+        (Some(explicit), Some((limit, computed))) if explicit != computed => {
+            return Err(TokenSaveError::Config {
+                message: format!(
+                    "conflicting tokensave_read parameters '{}' and '{LIMIT}'; \
+                     '{}'={start} with '{LIMIT}'={limit} ends at line {computed}, \
+                     but '{}' is {explicit}",
+                    names.end, names.start, names.end
+                ),
+            });
+        }
+        (Some(explicit), _) => explicit,
+        (None, Some((_, computed))) => computed,
+        (None, None) => u32::MAX,
     };
     Ok(LineRange { start, end })
 }
@@ -1694,20 +1795,19 @@ pub(super) async fn handle_read(cg: &TokenSave, mut args: Value) -> Result<ToolR
 
     // Validate before file I/O or digest checks so a misspelled range cannot
     // silently become a full-file read or an unchanged response.
-    if let Some(parameters) = args.as_object_mut() {
-        normalize_read_range_aliases(parameters)?;
+    let range_names = if let Some(parameters) = args.as_object_mut() {
+        let names = normalize_read_aliases(parameters)?;
         let unknown: Vec<&str> = parameters
             .keys()
             .map(String::as_str)
             .filter(|key| {
                 !matches!(
                     *key,
-                    "file"
-                        | "path"
-                        | "mode"
+                    FILE | "mode"
                         | "lines"
                         | START
                         | END
+                        | LIMIT
                         | "if_digest"
                         | "force"
                         | "format"
@@ -1719,22 +1819,30 @@ pub(super) async fn handle_read(cg: &TokenSave, mut args: Value) -> Result<ToolR
         if !unknown.is_empty() {
             return Err(TokenSaveError::Config {
                 message: format!(
-                    "unknown tokensave_read parameter(s): {}; accepted parameters: file (alias: path), \
-                     mode, lines, {START} (alias: {START_LINE}), {END} (alias: {END_LINE}), \
-                     if_digest, force, format, graph_root, graph_branch; \
-                     mode='lines' takes 'lines' (e.g. '120-180') or '{START}'/'{END}'",
+                    "unknown tokensave_read parameter(s): {}; accepted parameters: \
+                     {FILE} (aliases: {PATH}, {FILE_PATH}), mode, lines, \
+                     {START} (aliases: {START_LINE}, {OFFSET}), {END} (alias: {END_LINE}), \
+                     {LIMIT}, if_digest, force, format, graph_root, graph_branch; \
+                     mode='lines' takes 'lines' (e.g. '120-180') or '{START}'/'{END}'/'{LIMIT}'",
                     unknown.join(", ")
                 ),
             });
         }
-    }
+        names
+    } else {
+        ReadRangeNames {
+            start: START,
+            end: END,
+        }
+    };
 
     let file = file_arg(&args).ok_or_else(|| TokenSaveError::Config {
-        message: "missing required parameter: file (alias: path)".to_string(),
+        message: format!("missing required parameter: {FILE} (aliases: {PATH}, {FILE_PATH})"),
     })?;
 
     // A range argument without a mode means `lines`; an explicit mode wins.
-    let has_range = args.get("lines").is_some() || args.get(START).is_some();
+    let has_range =
+        args.get("lines").is_some() || args.get(START).is_some() || args.get(LIMIT).is_some();
     let mode_str = args
         .get("mode")
         .and_then(|v| v.as_str())
@@ -1749,7 +1857,7 @@ pub(super) async fn handle_read(cg: &TokenSave, mut args: Value) -> Result<ToolR
         .unwrap_or("text");
 
     let line_range = if mode == ReadMode::Lines {
-        Some(read_line_range(&args)?)
+        Some(read_line_range(&args, &range_names)?)
     } else {
         None
     };
@@ -2429,8 +2537,432 @@ async fn companion_doc_paths(cg: &TokenSave, file: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::indexed_rel_path;
+    use super::{
+        handle_read, indexed_rel_path, normalize_read_aliases, read_line_range, ReadRangeNames,
+    };
+    use crate::tokensave::TokenSave;
+    use serde_json::{json, Value};
     use std::path::Path;
+
+    fn text_body(value: &Value) -> &str {
+        value["content"][0]["text"].as_str().unwrap_or_default()
+    }
+
+    fn numbered_lines(text: &str) -> Vec<&str> {
+        let (_, body) = text.split_once("\n\n").unwrap_or(("", text));
+        body.lines().collect()
+    }
+
+    async fn make_read_fixture() -> (tempfile::TempDir, TokenSave) {
+        use std::fmt::Write;
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap_or_else(|e| panic!("create src: {e}"));
+        let mut content = String::new();
+        for n in 1..=25 {
+            let _ = writeln!(content, "line-{n}");
+        }
+        std::fs::write(src.join("sample.txt"), content)
+            .unwrap_or_else(|e| panic!("write fixture: {e}"));
+        let cg = TokenSave::init(dir.path())
+            .await
+            .unwrap_or_else(|e| panic!("init project: {e}"));
+        (dir, cg)
+    }
+
+    #[tokio::test]
+    async fn read_accepts_claude_code_aliases_and_infers_mode() {
+        let (_dir, cg) = make_read_fixture().await;
+
+        // `file_path` alone defaults to full mode and reads all 25 lines.
+        let full = handle_read(&cg, json!({ "file_path": "src/sample.txt" }))
+            .await
+            .unwrap_or_else(|e| panic!("file_path full read failed: {e}"));
+        let full_text = text_body(&full.value);
+        assert!(full_text.contains("mode: full\n"), "{full_text}");
+        assert_eq!(numbered_lines(full_text).len(), 25, "{full_text}");
+
+        // `file_path` + `offset` + `limit` defaults to lines mode and returns
+        // exactly `limit` inclusive lines starting at `offset` (10..=14).
+        let slice = handle_read(
+            &cg,
+            json!({ "file_path": "src/sample.txt", "offset": 10, "limit": 5 }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("offset+limit read failed: {e}"));
+        let slice_text = text_body(&slice.value);
+        assert!(slice_text.contains("mode: lines\n"), "{slice_text}");
+        assert_eq!(
+            numbered_lines(slice_text),
+            vec![
+                "    10\tline-10",
+                "    11\tline-11",
+                "    12\tline-12",
+                "    13\tline-13",
+                "    14\tline-14",
+            ],
+            "{slice_text}"
+        );
+
+        // `offset` alone reads from `offset` through EOF.
+        let from_offset = handle_read(&cg, json!({ "file_path": "src/sample.txt", "offset": 23 }))
+            .await
+            .unwrap_or_else(|e| panic!("offset-only read failed: {e}"));
+        let offset_text = text_body(&from_offset.value);
+        assert!(offset_text.contains("mode: lines\n"), "{offset_text}");
+        assert_eq!(
+            numbered_lines(offset_text),
+            vec!["    23\tline-23", "    24\tline-24", "    25\tline-25"],
+            "{offset_text}"
+        );
+
+        // `limit` alone reads from implicit line 1.
+        let from_limit = handle_read(&cg, json!({ "file_path": "src/sample.txt", "limit": 20 }))
+            .await
+            .unwrap_or_else(|e| panic!("limit-only read failed: {e}"));
+        let limit_text = text_body(&from_limit.value);
+        assert!(limit_text.contains("mode: lines\n"), "{limit_text}");
+        let limit_lines = numbered_lines(limit_text);
+        assert_eq!(limit_lines.len(), 20, "{limit_text}");
+        assert_eq!(limit_lines[0], "     1\tline-1", "{limit_text}");
+        assert_eq!(limit_lines[19], "    20\tline-20", "{limit_text}");
+
+        // `offset` + `limit` returns exactly 20 inclusive lines (5..=24) and
+        // clamps cleanly at EOF when `offset + limit - 1` passes the file end.
+        let twenty = handle_read(
+            &cg,
+            json!({ "file_path": "src/sample.txt", "offset": 5, "limit": 20 }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("offset=5 limit=20 read failed: {e}"));
+        let twenty_lines = numbered_lines(text_body(&twenty.value));
+        assert_eq!(twenty_lines.len(), 20);
+        assert_eq!(twenty_lines[0], "     5\tline-5");
+        assert_eq!(twenty_lines[19], "    24\tline-24");
+
+        let past_eof = handle_read(
+            &cg,
+            json!({ "file_path": "src/sample.txt", "offset": 23, "limit": 100 }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("offset+limit past EOF failed: {e}"));
+        assert_eq!(
+            numbered_lines(text_body(&past_eof.value)),
+            vec!["    23\tline-23", "    24\tline-24", "    25\tline-25"]
+        );
+
+        // `limit: 1` returns exactly one line, both with and without `offset`.
+        let one_default = handle_read(&cg, json!({ "file_path": "src/sample.txt", "limit": 1 }))
+            .await
+            .unwrap_or_else(|e| panic!("limit=1 read failed: {e}"));
+        assert_eq!(
+            numbered_lines(text_body(&one_default.value)),
+            vec!["     1\tline-1"]
+        );
+        let one_offset = handle_read(
+            &cg,
+            json!({ "file_path": "src/sample.txt", "offset": 10, "limit": 1 }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("offset=10 limit=1 read failed: {e}"));
+        assert_eq!(
+            numbered_lines(text_body(&one_offset.value)),
+            vec!["    10\tline-10"]
+        );
+
+        // Numeric strings for `offset` and `limit` match existing `start`/`end` support.
+        let str_args = handle_read(
+            &cg,
+            json!({ "file_path": "src/sample.txt", "offset": "10", "limit": "2" }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("string offset+limit failed: {e}"));
+        assert_eq!(
+            numbered_lines(text_body(&str_args.value)),
+            vec!["    10\tline-10", "    11\tline-11"]
+        );
+
+        // Aliased reads match canonical reads byte-for-byte (including digest),
+        // and `if_digest` from the canonical read skips re-sending the body.
+        let canonical = handle_read(
+            &cg,
+            json!({ "file": "src/sample.txt", "start": 10, "end": 14 }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("canonical read failed: {e}"));
+        assert_eq!(text_body(&canonical.value), slice_text);
+
+        let digest = text_body(&canonical.value)
+            .lines()
+            .find_map(|line| line.strip_prefix("digest: "))
+            .unwrap_or_else(|| panic!("missing digest line"));
+        let unchanged = handle_read(
+            &cg,
+            json!({
+                "file_path": "src/sample.txt",
+                "offset": 10,
+                "limit": 5,
+                "if_digest": digest,
+            }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("if_digest alias read failed: {e}"));
+        assert!(
+            text_body(&unchanged.value).contains("unchanged: true\n"),
+            "{}",
+            text_body(&unchanged.value)
+        );
+
+        // Explicit `mode` still wins when `offset`/`limit` are passed.
+        let explicit_full = handle_read(
+            &cg,
+            json!({
+                "file_path": "src/sample.txt",
+                "offset": 10,
+                "limit": 5,
+                "mode": "full",
+            }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("explicit mode=full failed: {e}"));
+        let explicit_full_text = text_body(&explicit_full.value);
+        assert!(
+            explicit_full_text.contains("mode: full\n"),
+            "{explicit_full_text}"
+        );
+        assert_eq!(numbered_lines(explicit_full_text).len(), 25);
+
+        let explicit_map = handle_read(
+            &cg,
+            json!({
+                "file_path": "src/sample.txt",
+                "offset": 10,
+                "limit": 5,
+                "mode": "map",
+            }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("explicit mode=map failed: {e}"));
+        assert!(
+            text_body(&explicit_map.value).contains("mode: map\n"),
+            "{}",
+            text_body(&explicit_map.value)
+        );
+
+        // `handle_read` rejects invalid `offset` / `limit` values before I/O.
+        for bad in [
+            json!({ "file_path": "src/sample.txt", "offset": 0, "limit": 5 }),
+            json!({ "file_path": "src/sample.txt", "limit": 0 }),
+            json!({ "file_path": "src/sample.txt", "offset": 10, "limit": 0 }),
+            json!({ "file_path": "src/sample.txt", "offset": 10, "limit": u64::MAX }),
+        ] {
+            assert!(
+                handle_read(&cg, bad.clone()).await.is_err(),
+                "expected error for {bad}"
+            );
+        }
+
+        // JSON format works with the aliased parameters.
+        let json_read = handle_read(
+            &cg,
+            json!({
+                "file_path": "src/sample.txt",
+                "offset": 10,
+                "limit": 2,
+                "format": "json",
+            }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("json alias read failed: {e}"));
+        let parsed: Value = serde_json::from_str(text_body(&json_read.value))
+            .unwrap_or_else(|e| panic!("invalid json response: {e}"));
+        assert_eq!(parsed["mode"], "lines");
+        assert_eq!(parsed["file"], "src/sample.txt");
+        assert_eq!(parsed["body"], "    10\tline-10\n    11\tline-11");
+
+        // Unknown parameters still fail and advertise the new aliases.
+        let Err(unknown_err) =
+            handle_read(&cg, json!({ "file_path": "src/sample.txt", "bogus": 1 })).await
+        else {
+            panic!("expected unknown parameter error");
+        };
+        let unknown_msg = unknown_err.to_string();
+        assert!(
+            unknown_msg.contains("unknown tokensave_read parameter(s): bogus")
+                && unknown_msg.contains("file_path")
+                && unknown_msg.contains("offset")
+                && unknown_msg.contains("limit"),
+            "{unknown_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_accepts_matching_aliases_and_rejects_conflicts() {
+        let (_dir, cg) = make_read_fixture().await;
+
+        // Matching path and range spellings succeed.
+        for args in [
+            json!({ "file": "src/sample.txt", "file_path": "src/sample.txt", "limit": 2 }),
+            json!({
+                "file": "src/sample.txt",
+                "path": "src/sample.txt",
+                "file_path": "src/sample.txt",
+                "start": 10,
+                "start_line": "10",
+                "offset": 10,
+                "end": 11,
+                "end_line": "11",
+                "limit": 2,
+            }),
+            json!({ "file_path": "src/sample.txt", "end": 2, "limit": 2 }),
+            json!({ "file_path": "src/sample.txt", "offset": 10, "end": 11, "limit": 2 }),
+            json!({
+                "file_path": "src/sample.txt",
+                "start_line": "10",
+                "end_line": "11",
+                "limit": "2",
+            }),
+        ] {
+            let result = handle_read(&cg, args.clone())
+                .await
+                .unwrap_or_else(|e| panic!("matching aliases rejected for {args}: {e}"));
+            assert_eq!(numbered_lines(text_body(&result.value)).len(), 2, "{args}");
+        }
+
+        // Conflicting path, start, and end/limit combinations fail with the offending names.
+        for (args, expected_a, expected_b) in [
+            (
+                json!({ "file": "src/sample.txt", "file_path": "src/other.txt" }),
+                "'file'",
+                "'file_path'",
+            ),
+            (
+                json!({ "path": "src/sample.txt", "file_path": "src/other.txt" }),
+                "'path'",
+                "'file_path'",
+            ),
+            (
+                json!({ "file": "src/sample.txt", "path": "src/other.txt" }),
+                "'file'",
+                "'path'",
+            ),
+            (
+                json!({ "file": "src/sample.txt", "file_path": 123 }),
+                "'file'",
+                "'file_path'",
+            ),
+            (
+                json!({ "file_path": "src/sample.txt", "start": 1, "offset": 2 }),
+                "'start'",
+                "'offset'",
+            ),
+            (
+                json!({ "file_path": "src/sample.txt", "start_line": 1, "offset": 2 }),
+                "'start_line'",
+                "'offset'",
+            ),
+            (
+                json!({ "file_path": "src/sample.txt", "start": 1, "start_line": 1, "offset": 2 }),
+                "'start'",
+                "'offset'",
+            ),
+            (
+                json!({ "file_path": "src/sample.txt", "offset": 10, "end": 15, "limit": 5 }),
+                "'end'",
+                "'limit'",
+            ),
+            (
+                json!({ "file_path": "src/sample.txt", "offset": 10, "end_line": 13, "limit": 5 }),
+                "'end_line'",
+                "'limit'",
+            ),
+            (
+                json!({ "file_path": "src/sample.txt", "end": 6, "limit": 5 }),
+                "'end'",
+                "'limit'",
+            ),
+            (
+                json!({ "file_path": "src/sample.txt", "end": 3, "limit": 5 }),
+                "'end'",
+                "'limit'",
+            ),
+        ] {
+            let Err(err) = handle_read(&cg, args.clone()).await else {
+                panic!("expected conflict error for {args}");
+            };
+            let msg = err.to_string();
+            assert!(
+                msg.contains("conflicting tokensave_read parameters")
+                    && msg.contains(expected_a)
+                    && msg.contains(expected_b),
+                "unexpected error for {args}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_line_range_validates_limit_and_overflow_bounds() {
+        let names = ReadRangeNames {
+            start: "offset",
+            end: "end",
+        };
+        let normalize = |mut value: Value| {
+            let map = value
+                .as_object_mut()
+                .unwrap_or_else(|| panic!("expected object"));
+            let names = normalize_read_aliases(map)
+                .unwrap_or_else(|e| panic!("normalize failed for {map:?}: {e}"));
+            (value, names)
+        };
+
+        // Invalid `offset` and `limit` values are rejected.
+        for bad in [
+            json!({ "offset": 0, "limit": 5 }),
+            json!({ "offset": -1, "limit": 5 }),
+            json!({ "limit": 0 }),
+            json!({ "limit": -5 }),
+            json!({ "limit": "0" }),
+            json!({ "limit": "abc" }),
+            json!({ "limit": 1.5 }),
+            json!({ "limit": true }),
+            json!({ "limit": null }),
+            json!({ "offset": 10, "limit": u64::MAX }),
+            json!({ "offset": 10, "limit": u32::MAX }),
+            json!({ "offset": u32::MAX, "limit": 2 }),
+            json!({ "offset": 2, "limit": u32::MAX, "end": u32::MAX }),
+            json!({ "offset": 10, "limit": 5, "end": 3 }),
+            json!({ "end": 10 }),
+        ] {
+            let (normalized, parsed_names) = normalize(bad.clone());
+            assert!(
+                read_line_range(&normalized, &parsed_names).is_err(),
+                "expected error for {bad}"
+            );
+        }
+
+        // Exact `u32::MAX` boundaries succeed without overflow.
+        let (max_single, parsed_names) = normalize(json!({ "offset": u32::MAX, "limit": 1 }));
+        let range = read_line_range(&max_single, &parsed_names)
+            .unwrap_or_else(|e| panic!("u32::MAX with limit=1 failed: {e}"));
+        assert_eq!((range.start, range.end), (u32::MAX, u32::MAX));
+
+        let (max_full, parsed_names) = normalize(json!({ "offset": 1, "limit": u32::MAX }));
+        let range = read_line_range(&max_full, &parsed_names)
+            .unwrap_or_else(|e| panic!("start=1 with limit=u32::MAX failed: {e}"));
+        assert_eq!((range.start, range.end), (1, u32::MAX));
+
+        // Conflict message cites the caller's `offset` and `end` spellings.
+        let Err(err) = read_line_range(&json!({ "start": 10, "end": 15, "limit": 5 }), &names)
+        else {
+            panic!("expected conflict error");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("'offset'=10") && msg.contains("ends at line 14") && msg.contains("15"),
+            "{msg}"
+        );
+    }
 
     #[test]
     fn read_permission_failure_has_no_missing_file_guidance() {
