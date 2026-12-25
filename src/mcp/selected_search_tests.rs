@@ -243,3 +243,286 @@ async fn selected_searches_report_an_index_being_built() {
         drop(lock);
     }
 }
+
+/// Returns the single tool payload block from `response`, skipping server
+/// provenance, warning, and metrics blocks.
+fn single_root_payload(response: &Value) -> &str {
+    let content = response["result"]["content"]
+        .as_array()
+        .expect("content array");
+    let payloads: Vec<&str> = content
+        .iter()
+        .filter_map(|block| block["text"].as_str())
+        .filter(|text| {
+            !text.starts_with("tokensave_graph: ")
+                && !text.starts_with("WARNING: ")
+                && !text.starts_with("\ntokensave_metrics: ")
+        })
+        .collect();
+    assert_eq!(payloads.len(), 1, "expected one payload block: {content:?}");
+    payloads[0]
+}
+
+/// Calls `tool` and returns the parsed JSON-RPC response.
+async fn call_json(server: &Arc<McpServer>, tool: &str, arguments: Value) -> Value {
+    let request: JsonRpcRequest = serde_json::from_value(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": arguments }
+    }))
+    .expect("valid request");
+    let response = Box::pin(server.handle_request(&request))
+        .await
+        .expect("a response");
+    serde_json::to_value(&response).expect("serializable response")
+}
+
+/// A repository indexed on `main` with a shared relative path (`src/lib.rs`).
+async fn indexed_repo_with_shared_path(marker: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("project");
+    git(dir.path(), &["init", "-q", "-b", "main"]);
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).expect("create src");
+    std::fs::write(
+        src.join("lib.rs"),
+        format!("pub fn shared_symbol() -> &'static str {{ \"{marker}\" }}\n"),
+    )
+    .expect("write src/lib.rs");
+    git(dir.path(), &["add", "src/lib.rs"]);
+    git(dir.path(), &["commit", "-q", "-m", "fixture"]);
+    let cg = TokenSave::init(dir.path()).await.expect("init project");
+    cg.index_all().await.expect("index project");
+    cg.db().checkpoint().await.expect("checkpoint");
+    dir
+}
+
+#[tokio::test]
+async fn federated_search_and_files_identify_graph_root_and_preserve_single_root() {
+    let repo_a = indexed_repo_with_shared_path("alpha_marker").await;
+    let repo_b = indexed_repo_with_shared_path("beta_marker").await;
+    let root_a = repo_a
+        .path()
+        .canonicalize()
+        .expect("canonical root_a")
+        .to_string_lossy()
+        .into_owned();
+    let root_b = repo_b
+        .path()
+        .canonicalize()
+        .expect("canonical root_b")
+        .to_string_lossy()
+        .into_owned();
+    let cg = TokenSave::open(repo_a.path()).await.expect("open repo_a");
+    let server = McpServer::new(cg, None).await;
+    let both = json!([root_a, root_b]);
+
+    // Multi-root symbol search in JSON format (with ids).
+    let response = call_json(
+        &server,
+        "tokensave_search",
+        json!({
+            "query": "shared_symbol",
+            "format": "json",
+            "ids": true,
+            "graph_root": both
+        }),
+    )
+    .await;
+    let content = response["result"]["content"]
+        .as_array()
+        .expect("content array");
+    assert_eq!(content.len(), 2, "{content:?}");
+    let items: Vec<Value> =
+        serde_json::from_str(content[1]["text"].as_str().expect("json text")).expect("valid json");
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert_eq!(items[0]["file"], "src/lib.rs");
+    assert_eq!(items[0]["graph_root"], root_a);
+    assert_eq!(items[1]["file"], "src/lib.rs");
+    assert_eq!(items[1]["graph_root"], root_b);
+    let id_a = items[0]["id"].as_str().expect("qualified id for a");
+    let id_b = items[1]["id"].as_str().expect("qualified id for b");
+    assert!(id_a.starts_with("graph:") && id_b.starts_with("graph:"));
+    assert_ne!(id_a, id_b);
+
+    // Multi-root symbol search in text format.
+    let response = call_json(
+        &server,
+        "tokensave_search",
+        json!({ "query": "shared_symbol", "format": "text", "graph_root": both }),
+    )
+    .await;
+    let content = response["result"]["content"]
+        .as_array()
+        .expect("content array");
+    assert_eq!(content.len(), 3, "no stray [] block: {content:?}");
+    assert!(content[1]["text"]
+        .as_str()
+        .expect("text a")
+        .starts_with(&format!("graph_root: {root_a}\ncount: 1\n")));
+    assert!(content[2]["text"]
+        .as_str()
+        .expect("text b")
+        .starts_with(&format!("graph_root: {root_b}\ncount: 1\n")));
+
+    // Multi-root literal search in JSON format.
+    let response = call_json(
+        &server,
+        "tokensave_search",
+        json!({
+            "query": "shared_symbol",
+            "literal": true,
+            "format": "json",
+            "graph_root": both
+        }),
+    )
+    .await;
+    let content = response["result"]["content"]
+        .as_array()
+        .expect("content array");
+    assert_eq!(content.len(), 3, "no stray [] block: {content:?}");
+    for (block, expected_root, marker) in [
+        (&content[1], &root_a, "alpha_marker"),
+        (&content[2], &root_b, "beta_marker"),
+    ] {
+        let parsed: Value =
+            serde_json::from_str(block["text"].as_str().expect("json block")).expect("valid json");
+        assert_eq!(parsed["graph_root"], expected_root.as_str());
+        assert_eq!(parsed["matches"][0]["graph_root"], expected_root.as_str());
+        assert!(parsed["matches"][0]["text"]
+            .as_str()
+            .expect("match text")
+            .contains(marker));
+    }
+
+    // Multi-root literal search in text format.
+    let response = call_json(
+        &server,
+        "tokensave_search",
+        json!({
+            "query": "shared_symbol",
+            "literal": true,
+            "format": "text",
+            "graph_root": both
+        }),
+    )
+    .await;
+    let content = response["result"]["content"]
+        .as_array()
+        .expect("content array");
+    assert_eq!(content.len(), 3, "no stray [] block: {content:?}");
+    assert!(content[1]["text"]
+        .as_str()
+        .expect("literal text a")
+        .starts_with(&format!("graph_root: {root_a}\ncount: 1\n")));
+    assert!(content[2]["text"]
+        .as_str()
+        .expect("literal text b")
+        .starts_with(&format!("graph_root: {root_b}\ncount: 1\n")));
+
+    // Multi-root literal search where one project has zero matches still labels both.
+    let response = call_json(
+        &server,
+        "tokensave_search",
+        json!({
+            "query": "alpha_marker",
+            "literal": true,
+            "format": "json",
+            "graph_root": both
+        }),
+    )
+    .await;
+    let content = response["result"]["content"]
+        .as_array()
+        .expect("content array");
+    assert_eq!(content.len(), 3, "no stray [] block: {content:?}");
+    let hit_block: Value = serde_json::from_str(content[1]["text"].as_str().expect("json block a"))
+        .expect("valid json a");
+    let empty_block: Value =
+        serde_json::from_str(content[2]["text"].as_str().expect("json block b"))
+            .expect("valid json b");
+    assert_eq!(hit_block["graph_root"], root_a);
+    assert_eq!(hit_block["count"], 1);
+    assert_eq!(hit_block["matches"][0]["graph_root"], root_a);
+    assert_eq!(empty_block["graph_root"], root_b);
+    assert_eq!(empty_block["count"], 0);
+    assert_eq!(empty_block["matches"], json!([]));
+
+    let response = call_json(
+        &server,
+        "tokensave_search",
+        json!({
+            "query": "alpha_marker",
+            "literal": true,
+            "format": "text",
+            "graph_root": both
+        }),
+    )
+    .await;
+    let content = response["result"]["content"]
+        .as_array()
+        .expect("content array");
+    assert_eq!(content.len(), 3, "no stray [] block: {content:?}");
+    assert!(content[1]["text"]
+        .as_str()
+        .expect("literal text a")
+        .starts_with(&format!("graph_root: {root_a}\ncount: 1\n")));
+    assert!(content[2]["text"]
+        .as_str()
+        .expect("literal text b")
+        .starts_with(&format!("graph_root: {root_b}\ncount: 0\n")));
+
+    // Multi-root tokensave_files in grouped and flat formats.
+    for (format, needle) in [("grouped", "1 indexed files"), ("flat", "src/lib.rs")] {
+        let response = call_json(
+            &server,
+            "tokensave_files",
+            json!({ "format": format, "graph_root": both }),
+        )
+        .await;
+        let content = response["result"]["content"]
+            .as_array()
+            .expect("content array");
+        assert_eq!(content.len(), 3, "{format}: {content:?}");
+        for (block, expected_root) in [(&content[1], &root_a), (&content[2], &root_b)] {
+            let text = block["text"].as_str().expect("files text");
+            assert!(
+                text.starts_with(&format!("graph_root: {expected_root}\n")),
+                "{format}: {text}"
+            );
+            assert!(text.contains(needle), "{format}: {text}");
+        }
+    }
+
+    // Single-project backwards compatibility: omitted and single-string graph_root.
+    // When `graph_root` is omitted, the server may prepend a worktree-mismatch
+    // `WARNING:` block because tests run inside the repository worktree; select
+    // the payload block rather than assuming index 0.
+    for root_arg in [None, Some(root_b.as_str())] {
+        let mut sym_json = json!({ "query": "shared_symbol", "format": "json" });
+        let mut lit_json = json!({ "query": "shared_symbol", "literal": true, "format": "json" });
+        let mut sym_text = json!({ "query": "shared_symbol", "format": "text" });
+        let mut files = json!({ "format": "grouped" });
+        if let Some(root) = root_arg {
+            for args in [&mut sym_json, &mut lit_json, &mut sym_text, &mut files] {
+                args["graph_root"] = json!(root);
+            }
+        }
+        let res = call_json(&server, "tokensave_search", sym_json).await;
+        let items: Vec<Value> = serde_json::from_str(single_root_payload(&res)).expect("json");
+        assert!(items[0].get("graph_root").is_none(), "{items:?}");
+
+        let res = call_json(&server, "tokensave_search", lit_json).await;
+        let obj: Value = serde_json::from_str(single_root_payload(&res)).expect("json");
+        assert!(obj.get("graph_root").is_none(), "{obj:?}");
+        assert!(obj["matches"][0].get("graph_root").is_none(), "{obj:?}");
+
+        let res = call_json(&server, "tokensave_search", sym_text).await;
+        let text = single_root_payload(&res);
+        assert!(!text.starts_with("graph_root: "), "{text}");
+
+        let res = call_json(&server, "tokensave_files", files).await;
+        let text = single_root_payload(&res);
+        assert!(!text.starts_with("graph_root: "), "{text}");
+    }
+}

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::errors::{Result, TokenSaveError};
-use crate::mcp::tools::{rerender_json, ToolResult};
+use crate::mcp::tools::{add_count, mark_truncated, rerender_json, truncate_response, ToolResult};
 use crate::tokensave::TokenSave;
 use crate::types::NodeKind;
 
@@ -211,15 +211,20 @@ const PER_ROOT_CAP: usize = 25;
 
 /// Merges per-root results into one response.
 ///
-/// Each root's payload is parsed as a JSON array and the arrays are
-/// interleaved round-robin by rank: first result from every root, then second
-/// from every root, and so on. Entries keep the qualified node IDs and
-/// provenance that [`qualify_result`] already attached, so a caller can tell
-/// which graph any entry came from and can replay its ID safely.
+/// Each root's JSON array payload (including bare arrays previously wrapped by
+/// [`truncate_response`] when they exceeded the response limit) is tagged with
+/// `"graph_root"` on every entry and interleaved round-robin by rank, capped
+/// at [`PER_ROOT_CAP`] per root. Any truncation counts from the per-root wrap
+/// or the cap are preserved in the merged object before passing it back
+/// through [`truncate_response`].
 ///
-/// A root whose payload is not an array is passed through as its own content
-/// block rather than dropped — better to hand back something the caller can
-/// read than to silently lose a root's answer to a shape assumption.
+/// JSON object payloads that are not wrapped arrays (such as literal search
+/// results or sibling notes) keep their own content block with `"graph_root"`
+/// added to the object and to each entry in `"matches"`, refitted through
+/// [`rerender_json`]. Non-JSON text blocks (such as text search output and
+/// `tokensave_files`) keep their own block prefixed with a
+/// `graph_root: <path>` heading. When only passthrough blocks were produced,
+/// no empty `[]` block is emitted.
 pub(crate) fn merge_federated_results(
     parts: Vec<(String, ToolResult)>,
     collapsed: &[PathBuf],
@@ -228,9 +233,12 @@ pub(crate) fn merge_federated_results(
     let mut roots: Vec<String> = Vec::new();
     let mut arrays: Vec<Vec<Value>> = Vec::new();
     let mut passthrough: Vec<Value> = Vec::new();
+    let mut root_truncated = false;
+    let mut omitted_items = 0usize;
+    let mut omitted_chars = 0usize;
 
     for (root, result) in parts {
-        roots.push(root);
+        roots.push(root.clone());
         touched_files.extend(result.touched_files.iter().cloned());
         let blocks = result
             .value
@@ -249,11 +257,43 @@ pub(crate) fn merge_federated_results(
                 continue;
             }
             match serde_json::from_str::<Value>(text) {
-                Ok(Value::Array(items)) => entries = Some(items),
-                _ => passthrough.push(block),
+                Ok(Value::Array(mut items)) => {
+                    for item in &mut items {
+                        set_graph_root(item, &root);
+                    }
+                    entries.get_or_insert_with(Vec::new).extend(items);
+                }
+                Ok(Value::Object(mut map)) if is_truncated_array_object(&map) => {
+                    root_truncated = true;
+                    omitted_items = omitted_items.saturating_add(json_count(&map, "omitted"));
+                    omitted_chars = omitted_chars.saturating_add(json_count(&map, "omitted_chars"));
+                    if let Some(Value::Array(mut items)) = map.remove("results") {
+                        for item in &mut items {
+                            set_graph_root(item, &root);
+                        }
+                        entries.get_or_insert_with(Vec::new).extend(items);
+                    }
+                }
+                Ok(Value::Object(map)) => {
+                    let labeled = label_passthrough_json(map, &root);
+                    let rendered = rerender_json(text, labeled);
+                    passthrough.push(json!({ "type": "text", "text": rendered }));
+                }
+                _ => {
+                    passthrough.push(json!({
+                        "type": "text",
+                        "text": format_text_block_with_root(&root, text)
+                    }));
+                }
             }
         }
-        arrays.push(entries.unwrap_or_default());
+        if let Some(items) = entries {
+            arrays.push(items);
+        }
+    }
+
+    for entries in &arrays {
+        omitted_items = omitted_items.saturating_add(entries.len().saturating_sub(PER_ROOT_CAP));
     }
 
     // Round-robin by rank, capped per root.
@@ -294,11 +334,25 @@ pub(crate) fn merge_federated_results(
     }
 
     let mut content = vec![json!({"type": "text", "text": banner})];
-    content.push(json!({
-        "type": "text",
-        "text": serde_json::to_string_pretty(&Value::Array(merged))
-            .unwrap_or_else(|_| "[]".to_string())
-    }));
+    let has_truncation = root_truncated || omitted_items > 0 || omitted_chars > 0;
+    if !merged.is_empty() || has_truncation || passthrough.is_empty() {
+        let payload = if has_truncation {
+            let mut map = serde_json::Map::new();
+            map.insert("results".to_string(), Value::Array(merged));
+            mark_truncated(&mut map);
+            add_count(&mut map, "omitted", omitted_items);
+            add_count(&mut map, "omitted_chars", omitted_chars);
+            Value::Object(map)
+        } else {
+            Value::Array(merged)
+        };
+        let serialized =
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "[]".to_string());
+        content.push(json!({
+            "type": "text",
+            "text": truncate_response(&serialized)
+        }));
+    }
     content.extend(passthrough);
 
     touched_files.sort();
@@ -306,6 +360,64 @@ pub(crate) fn merge_federated_results(
     ToolResult {
         value: json!({ "content": content }),
         touched_files,
+    }
+}
+
+/// Whether `map` is a bare JSON array that `truncate_json_to` wrapped when it
+/// exceeded the response limit.
+fn is_truncated_array_object(map: &serde_json::Map<String, Value>) -> bool {
+    map.get("results").is_some_and(Value::is_array)
+        && map.get("truncated").and_then(Value::as_bool) == Some(true)
+        && map.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "results" | "truncated" | "truncation_hint" | "omitted" | "omitted_chars"
+            )
+        })
+}
+
+fn json_count(map: &serde_json::Map<String, Value>, key: &str) -> usize {
+    map.get(key)
+        .and_then(Value::as_u64)
+        .map_or(0, |count| usize::try_from(count).unwrap_or(usize::MAX))
+}
+
+fn set_graph_root(value: &mut Value, root: &str) {
+    if let Value::Object(map) = value {
+        map.insert("graph_root".to_string(), json!(root));
+    }
+}
+
+/// Places `graph_root` at the start of a passthrough JSON object and on every
+/// object inside its `matches` array (used by literal search JSON).
+fn label_passthrough_json(mut map: serde_json::Map<String, Value>, root: &str) -> Value {
+    if let Some(Value::Array(matches)) = map.get_mut("matches") {
+        for entry in matches {
+            set_graph_root(entry, root);
+        }
+    }
+    let mut labeled = serde_json::Map::with_capacity(map.len() + 1);
+    labeled.insert("graph_root".to_string(), json!(root));
+    for (key, value) in map {
+        if key != "graph_root" {
+            labeled.insert(key, value);
+        }
+    }
+    Value::Object(labeled)
+}
+
+/// Prefixes a non-JSON federated text block with its project root. Control
+/// characters are JSON-escaped so a path cannot inject extra heading lines.
+fn format_text_block_with_root(root: &str, text: &str) -> String {
+    let heading = if root.chars().any(char::is_control) {
+        serde_json::to_string(root).unwrap_or_else(|_| root.to_string())
+    } else {
+        root.to_string()
+    };
+    if text.is_empty() {
+        format!("graph_root: {heading}")
+    } else {
+        format!("graph_root: {heading}\n{text}")
     }
 }
 
@@ -1704,5 +1816,339 @@ mod tests {
         qualify_result(&selected, &mut result).await.unwrap();
 
         assert_eq!(result.value["content"][1]["text"], prose);
+    }
+
+    fn federated_part(root: &str, text: &str, touched: &[&str]) -> (String, ToolResult) {
+        let banner = format!(
+            "tokensave_graph: root={} branch=\"single-db\" read_only=true",
+            serde_json::to_string(root).unwrap()
+        );
+        (
+            root.to_string(),
+            ToolResult {
+                value: json!({
+                    "content": [
+                        { "type": "text", "text": banner },
+                        { "type": "text", "text": text }
+                    ]
+                }),
+                touched_files: touched.iter().map(|path| (*path).to_string()).collect(),
+            },
+        )
+    }
+
+    #[test]
+    fn federated_symbol_json_tags_each_entry_and_interleaves_round_robin() {
+        let a = serde_json::to_string_pretty(&json!([
+            { "name": "McpServer", "file": "src/lib.rs", "line": 1 },
+            { "name": "McpServer", "file": "src/server.rs", "line": 2 }
+        ]))
+        .unwrap();
+        let b = serde_json::to_string_pretty(&json!([
+            { "name": "McpServer", "file": "src/lib.rs", "line": 10 }
+        ]))
+        .unwrap();
+
+        let merged = merge_federated_results(
+            vec![
+                federated_part("/w/a", &a, &["src/lib.rs", "src/server.rs"]),
+                federated_part("/w/b", &b, &["src/lib.rs"]),
+            ],
+            &[],
+        );
+
+        let content = merged.value["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        let banner = content[0]["text"].as_str().unwrap();
+        assert_eq!(
+            banner,
+            "tokensave_graph: federated across 2 root(s): /w/a, /w/b"
+        );
+        let items: Vec<Value> = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["graph_root"], "/w/a");
+        assert_eq!(items[0]["line"], 1);
+        assert_eq!(items[1]["graph_root"], "/w/b");
+        assert_eq!(items[1]["line"], 10);
+        assert_eq!(items[2]["graph_root"], "/w/a");
+        assert_eq!(items[2]["file"], "src/server.rs");
+        assert_eq!(merged.touched_files, vec!["src/lib.rs", "src/server.rs"]);
+    }
+
+    #[test]
+    fn federated_symbol_json_preserves_per_root_truncation_and_cap_counts() {
+        let wrapped_items: Vec<Value> = (0..30)
+            .map(|line| json!({ "name": "Sym", "file": "src/lib.rs", "line": line }))
+            .collect();
+        let a = json!({
+            "results": wrapped_items,
+            "truncated": true,
+            "omitted": 12,
+            "omitted_chars": 40,
+            "truncation_hint": "earlier cut"
+        })
+        .to_string();
+        let b = serde_json::to_string(&json!([
+            { "name": "Sym", "file": "src/lib.rs", "line": 99 }
+        ]))
+        .unwrap();
+
+        let merged = merge_federated_results(
+            vec![
+                federated_part("/w/a", &a, &["src/lib.rs"]),
+                federated_part("/w/b", &b, &["src/lib.rs"]),
+            ],
+            &[],
+        );
+
+        let content = merged.value["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        let body: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["truncated"], true);
+        // 12 omitted by the per-root cut plus 5 dropped by PER_ROOT_CAP (30 - 25).
+        assert_eq!(body["omitted"], 17);
+        assert_eq!(body["omitted_chars"], 40);
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 26);
+        assert_eq!(results[0]["graph_root"], "/w/a");
+        assert_eq!(results[1]["graph_root"], "/w/b");
+        assert!(results.iter().all(|item| item["graph_root"].is_string()));
+    }
+
+    #[test]
+    fn federated_symbol_json_truncates_oversized_merged_payload_truthfully() {
+        const LIMIT: usize = 15_000;
+        let make_entries = |tag: &str| -> String {
+            let entries: Vec<Value> = (0..30)
+                .map(|idx| {
+                    json!({
+                        "name": format!("{tag}_{idx}"),
+                        "file": "src/lib.rs",
+                        "line": idx,
+                        "signature": "x".repeat(420),
+                    })
+                })
+                .collect();
+            serde_json::to_string(&entries).unwrap()
+        };
+
+        let merged = merge_federated_results(
+            vec![
+                federated_part("/w/alpha", &make_entries("a"), &["src/lib.rs"]),
+                federated_part("/w/beta", &make_entries("b"), &["src/lib.rs"]),
+            ],
+            &[],
+        );
+
+        let raw = merged.value["content"][1]["text"].as_str().unwrap();
+        assert!(raw.len() <= LIMIT, "merged length {} > {LIMIT}", raw.len());
+        let body: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(body["truncated"], true);
+        let results = body["results"].as_array().unwrap();
+        let shown = results.len();
+        assert!(shown > 0 && shown < 50, "shown={shown}");
+        assert_eq!(body["omitted"], 60 - shown);
+        assert!(results
+            .iter()
+            .all(|item| item["graph_root"] == "/w/alpha" || item["graph_root"] == "/w/beta"));
+    }
+
+    #[test]
+    fn federated_literal_json_tags_object_and_matches_without_empty_array() {
+        let a = serde_json::to_string_pretty(&json!({
+            "literal": true,
+            "query": "McpServer",
+            "count": 1,
+            "total": 1,
+            "total_exact": true,
+            "truncated": false,
+            "matches": [{ "file": "src/lib.rs", "line": 3, "text": "struct McpServer;" }],
+            "unscanned": { "files": 2, "extensions": [{ "extension": "md", "files": 2 }] }
+        }))
+        .unwrap();
+        let b = serde_json::to_string_pretty(&json!({
+            "literal": true,
+            "query": "McpServer",
+            "count": 0,
+            "total": 0,
+            "total_exact": true,
+            "truncated": false,
+            "matches": []
+        }))
+        .unwrap();
+
+        let merged = merge_federated_results(
+            vec![
+                federated_part("/w/a", &a, &["src/lib.rs"]),
+                federated_part("/w/b", &b, &[]),
+            ],
+            &[],
+        );
+
+        let content = merged.value["content"].as_array().unwrap();
+        assert_eq!(content.len(), 3, "no stray [] block: {content:?}");
+        let first_raw = content[1]["text"].as_str().unwrap();
+        assert!(
+            first_raw.starts_with("{\n  \"graph_root\": \"/w/a\""),
+            "{first_raw}"
+        );
+        let first: Value = serde_json::from_str(first_raw).unwrap();
+        assert_eq!(first["graph_root"], "/w/a");
+        assert_eq!(first["matches"][0]["graph_root"], "/w/a");
+        assert_eq!(first["unscanned"]["files"], 2);
+        let second: Value = serde_json::from_str(content[2]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(second["graph_root"], "/w/b");
+        assert_eq!(second["matches"], json!([]));
+    }
+
+    #[test]
+    fn federated_literal_json_refits_when_graph_root_pushes_over_limit() {
+        const LIMIT: usize = 15_000;
+        let root = format!("/w/{}", "project_".repeat(12));
+        let mut matches = Vec::new();
+        let mut base = json!({
+            "literal": true,
+            "query": "needle",
+            "count": 0,
+            "total": 0,
+            "total_exact": true,
+            "truncated": false,
+            "matches": [],
+        });
+        while base.to_string().len() < LIMIT - 200 {
+            let line = matches.len() + 1;
+            matches.push(json!({
+                "file": "src/lib.rs",
+                "line": line,
+                "text": format!("let needle_{line} = \"{}\";", "v".repeat(200)),
+                "enclosing": "run",
+            }));
+            base["count"] = json!(matches.len());
+            base["total"] = json!(matches.len());
+            base["matches"] = Value::Array(matches.clone());
+        }
+        let original_total = matches.len();
+        let original_text = base.to_string();
+        assert!(original_text.len() <= LIMIT);
+
+        let merged = merge_federated_results(
+            vec![federated_part(&root, &original_text, &["src/lib.rs"])],
+            &[],
+        );
+
+        let raw = merged.value["content"][1]["text"].as_str().unwrap();
+        assert!(
+            raw.len() <= LIMIT,
+            "refitted length {} > {LIMIT}",
+            raw.len()
+        );
+        let parsed: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed["graph_root"], root);
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["total"], original_total);
+        let kept = parsed["matches"].as_array().unwrap();
+        assert!(!kept.is_empty() && kept.len() < original_total);
+        assert_eq!(parsed["count"], kept.len());
+        assert_eq!(parsed["omitted"], original_total - kept.len());
+        assert!(kept.iter().all(|entry| entry["graph_root"] == root));
+    }
+
+    #[test]
+    fn federated_text_blocks_prefix_each_project_and_escape_control_chars() {
+        let truncated = format!(
+            "count: 500\n\n{}\n\n[... truncated at 15000 chars]",
+            "a\n".repeat(10)
+        );
+        let merged = merge_federated_results(
+            vec![
+                federated_part("/w/a", "count: 1\n\nsrc/lib.rs:1-2: foo (function)\n", &[]),
+                federated_part("/w/b", "", &[]),
+                federated_part("/w/c\nspoof", &truncated, &[]),
+            ],
+            &[PathBuf::from("/w/a-wt")],
+        );
+
+        let content = merged.value["content"].as_array().unwrap();
+        assert_eq!(content.len(), 4, "no stray [] block: {content:?}");
+        assert!(content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("collapsed 1 worktree(s)"));
+        assert_eq!(
+            content[1]["text"],
+            "graph_root: /w/a\ncount: 1\n\nsrc/lib.rs:1-2: foo (function)\n"
+        );
+        assert_eq!(content[2]["text"], "graph_root: /w/b");
+        let escaped = content[3]["text"].as_str().unwrap();
+        assert!(
+            escaped.starts_with("graph_root: \"/w/c\\nspoof\"\n"),
+            "{escaped}"
+        );
+        assert!(
+            escaped.ends_with("[... truncated at 15000 chars]"),
+            "{escaped}"
+        );
+    }
+
+    #[test]
+    fn federated_mixed_array_sibling_note_and_empty_array_behavior() {
+        let empty = merge_federated_results(
+            vec![
+                federated_part("/w/a", "[]", &[]),
+                federated_part("/w/b", "[]", &[]),
+            ],
+            &[],
+        );
+        let empty_content = empty.value["content"].as_array().unwrap();
+        assert_eq!(empty_content.len(), 2);
+        assert_eq!(empty_content[1]["text"], "[]");
+
+        let only_sibling_note = merge_federated_results(
+            vec![federated_part(
+                "/w/a",
+                &json!({
+                    "results": [],
+                    "sibling_projects": ["/w/b"],
+                    "hint": "try sibling"
+                })
+                .to_string(),
+                &[],
+            )],
+            &[],
+        );
+        let note_content = only_sibling_note.value["content"].as_array().unwrap();
+        assert_eq!(note_content.len(), 2);
+        let note: Value = serde_json::from_str(note_content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(note["graph_root"], "/w/a");
+        assert_eq!(note["sibling_projects"], json!(["/w/b"]));
+
+        let mixed = merge_federated_results(
+            vec![
+                federated_part(
+                    "/w/a",
+                    &json!([{ "name": "Hit", "file": "src/lib.rs" }]).to_string(),
+                    &["src/lib.rs"],
+                ),
+                federated_part(
+                    "/w/b",
+                    &json!({
+                        "results": [],
+                        "truncated": true,
+                        "extra": "keep-as-object"
+                    })
+                    .to_string(),
+                    &[],
+                ),
+            ],
+            &[],
+        );
+        let mixed_content = mixed.value["content"].as_array().unwrap();
+        assert_eq!(mixed_content.len(), 3);
+        let hits: Value = serde_json::from_str(mixed_content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(hits[0]["graph_root"], "/w/a");
+        let extra: Value =
+            serde_json::from_str(mixed_content[2]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(extra["graph_root"], "/w/b");
+        assert_eq!(extra["extra"], "keep-as-object");
     }
 }

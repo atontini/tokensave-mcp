@@ -89,7 +89,7 @@ pub(super) fn truncate_json_to(s: &str, limit: usize) -> Option<String> {
 }
 
 /// Marks the top level of an answer that lost something.
-pub(super) fn mark_truncated(root: &mut Map<String, Value>) {
+pub(crate) fn mark_truncated(root: &mut Map<String, Value>) {
     // An object there already says what was cut, as `serialize_bounded_json`
     // writes it.
     if !root.get("truncated").is_some_and(Value::is_object) {
@@ -104,7 +104,7 @@ pub(super) fn mark_omitted(object: &mut Map<String, Value>, key: &str, omitted: 
 }
 
 /// Adds `count` to the marker `name` of `object`.
-pub(super) fn add_count(object: &mut Map<String, Value>, name: &str, count: usize) {
+pub(crate) fn add_count(object: &mut Map<String, Value>, name: &str, count: usize) {
     if count > 0 {
         let name = free_marker_name(object, name);
         let before = object.get(&name).and_then(Value::as_u64).unwrap_or(0);

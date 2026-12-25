@@ -20,6 +20,8 @@ mod symbol_target;
 mod truncation;
 pub mod workflow;
 
+pub(crate) use truncation::{add_count, mark_truncated};
+
 use std::collections::HashSet;
 
 use serde_json::{json, Value};
