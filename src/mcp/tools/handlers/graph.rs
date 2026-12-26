@@ -483,31 +483,29 @@ async fn search_one(
         .await;
     }
 
-    // Fetch one extra result: if it survives every filter, more matches exist
-    // than `limit`, and the text header says so instead of passing a capped
-    // answer off as the complete set (#645).
+    // Fetch one extra eligible result so the response can report truncation.
     let probe_limit = limit.saturating_add(1);
-    let mut results = if path_include.is_empty() && path_exclude.is_empty() && language.is_none() {
-        let results = cg.search(query, probe_limit).await?;
-        filter_by_scope(results, scope_prefix, |r| &r.node.file_path)
+    let query_ignore = crate::config::load_query_ignore(cg.project_root());
+    let mut results = if scope_prefix.is_none()
+        && path_include.is_empty()
+        && path_exclude.is_empty()
+        && language.is_none()
+        && query_ignore.is_empty()
+    {
+        cg.search(query, probe_limit).await?
     } else {
-        // Path filters drop candidates after the ranked search, so fetch a
-        // larger set first to keep `limit` satisfiable post-filter.
-        let candidate_limit = limit.saturating_mul(5).max(50);
-        let results = cg.search(query, candidate_limit).await?;
-        let results = filter_by_scope(results, scope_prefix, |r| &r.node.file_path);
-        let mut results =
-            filter_by_path_lists(results, &path_include, &path_exclude, |r| &r.node.file_path);
-        results.retain(|r| cg.file_matches_language(&r.node.file_path, language));
-        results.truncate(probe_limit);
-        results
+        let files = filter_by_scope(cg.get_all_files().await?, scope_prefix, |file| &file.path);
+        let files = filter_by_path_lists(files, &path_include, &path_exclude, |file| &file.path);
+        let paths: Vec<_> = files
+            .into_iter()
+            .map(|file| file.path)
+            .filter(|path| {
+                !query_ignore.is_ignored(path) && cg.file_matches_language(path, language)
+            })
+            .collect();
+        cg.search_in_paths(query, probe_limit, &paths).await?
     };
 
-    // Project-level query-ignore: drop results matching .tokensave/queryignore.
-    let query_ignore = crate::config::load_query_ignore(cg.project_root());
-    if !query_ignore.is_empty() {
-        results.retain(|r| !query_ignore.is_ignored(&r.node.file_path));
-    }
     let truncated = results.len() > limit;
     results.truncate(limit);
 
