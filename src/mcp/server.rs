@@ -29,10 +29,11 @@ use super::graph_scope::{
 };
 use super::tools::{
     baseline_policy, cap_baseline, disabled_area_message, dispatch_tool_call,
-    get_listed_tool_definitions, get_tool_definitions, is_always_load, is_disabled_tool,
+    get_always_load_tool_definitions, get_listed_tool_definitions, is_disabled_tool,
     is_graph_scoped_tool, is_hidden_tool, is_read_only_tool, is_selectorless_local_graph_tool,
-    is_tool_area, request_overhead_tokens, schema_overhead_tokens, settle_session_debt, tool_area,
-    without_disabled_references, SessionState, CORE_TOOLS, MORE_TOOL, TOOL_AREAS,
+    is_tool_area, registered_tool_definitions, request_overhead_tokens, schema_overhead_tokens,
+    settle_session_debt, tool_area, without_disabled_references, SessionState, CORE_TOOLS,
+    MORE_TOOL, TOOL_AREAS,
 };
 use super::transport::{ErrorCode, JsonRpcRequest, JsonRpcResponse};
 
@@ -836,11 +837,10 @@ impl McpServer {
             Some(cg) => cg.get_file_token_map().await.unwrap_or_default(),
             None => HashMap::new(),
         };
-        // Build schemas once and retain only the names and scalar estimate.
-        // All schemas drop before global DB initialization; nothing is cached
-        // or deferred to the first request.
+        // Derive session routing and the accounting estimate from the shared
+        // registry before serving requests.
         let (graph_scoped_tools, selectorless_local_graph_tools, read_only_tools, schema_overhead) = {
-            let mut definitions = get_tool_definitions();
+            let definitions = registered_tool_definitions();
             crate::profile::tools::register(
                 definitions
                     .iter()
@@ -867,8 +867,7 @@ impl McpServer {
                 .map(|definition| definition.name.clone())
                 .collect();
             // Preserve registry order and charge only always-loaded schemas.
-            definitions.retain(is_always_load);
-            let schema_overhead = schema_overhead_tokens(&definitions);
+            let schema_overhead = schema_overhead_tokens(&get_always_load_tool_definitions());
             (
                 graph_scoped_tools,
                 selectorless_local_graph_tools,
@@ -3429,9 +3428,10 @@ impl McpServer {
             && !tools.iter().any(|definition| definition.name == init)
         {
             tools.extend(
-                get_tool_definitions()
-                    .into_iter()
-                    .filter(|definition| definition.name == init),
+                registered_tool_definitions()
+                    .iter()
+                    .filter(|definition| definition.name == init)
+                    .cloned(),
             );
         }
         // Marks the schema as actually delivered so `handle_tools_call` knows
@@ -3493,11 +3493,11 @@ impl McpServer {
                     }));
                 }
             }
-            let names: Vec<String> = get_tool_definitions()
-                .into_iter()
+            let names: Vec<&str> = registered_tool_definitions()
+                .iter()
                 .filter(|definition| !is_hidden_tool(definition))
-                .map(|definition| definition.name)
-                .filter(|name| !CORE_TOOLS.contains(&name.as_str()))
+                .map(|definition| definition.name.as_str())
+                .filter(|name| !CORE_TOOLS.contains(name))
                 .filter(|name| !is_disabled_tool(name, &disabled))
                 .filter(|name| area == "all" || tool_area(name) == area)
                 .collect();
@@ -3901,7 +3901,7 @@ impl McpServer {
         // The area of an unknown name is the catch-all area, so the name must
         // be a tool before the call is reported as disabled.
         if is_disabled_tool(tool_name, &self.disabled_areas())
-            && get_tool_definitions()
+            && registered_tool_definitions()
                 .iter()
                 .any(|definition| definition.name == tool_name)
         {
@@ -5033,7 +5033,7 @@ mod startup_metadata_tests {
 
     #[tokio::test]
     async fn startup_metadata_preserves_registry_routing_and_schema_cost() {
-        let definitions = get_tool_definitions();
+        let definitions = registered_tool_definitions();
         let graph: HashSet<_> = definitions
             .iter()
             .filter(|d| is_graph_scoped_tool(d))
@@ -5100,9 +5100,9 @@ mod default_footprint_tests {
     /// The names of the tools that `text` mentions.
     fn tool_names_in(text: &str) -> Vec<String> {
         const PREFIX: &str = "tokensave_";
-        let known: Vec<String> = get_tool_definitions()
-            .into_iter()
-            .map(|definition| definition.name)
+        let known: Vec<String> = registered_tool_definitions()
+            .iter()
+            .map(|definition| definition.name.clone())
             .collect();
         text.match_indices(PREFIX)
             .map(|(start, _)| {
@@ -5201,7 +5201,7 @@ mod default_footprint_tests {
         let none = BTreeSet::new();
         let mut all_text = schema_resource(&none);
         all_text.push_str(&initialize_instructions(Toolset::Core, &none));
-        for definition in get_tool_definitions() {
+        for definition in registered_tool_definitions() {
             all_text.push_str(&definition.description);
         }
         assert_eq!(schema_resource(&none), SCHEMA_MARKDOWN);

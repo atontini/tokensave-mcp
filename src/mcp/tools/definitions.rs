@@ -4,6 +4,8 @@
 //! description, JSON Schema for its input parameters, MCP annotations
 //! (readOnlyHint, title), and optional `_meta` (anthropic/alwaysLoad).
 
+use std::sync::OnceLock;
+
 use serde_json::{json, Value};
 
 use super::read_parameters::{END, END_LINE, START, START_LINE};
@@ -233,6 +235,17 @@ pub const CONTEXT_DESCRIPTION: &str = "Build an AI-ready context for a task desc
 /// fail when called. Currently this only affects `tokensave_ast_grep_rewrite`,
 /// which shells out to the `ast-grep` binary.
 pub fn get_tool_definitions() -> Vec<ToolDefinition> {
+    registered_tool_definitions().to_vec()
+}
+
+/// Returns host-available schema templates. Per-session policies operate on
+/// borrowed or cloned templates and never change the shared registry.
+pub(crate) fn registered_tool_definitions() -> &'static [ToolDefinition] {
+    static DEFINITIONS: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+    DEFINITIONS.get_or_init(build_tool_definitions)
+}
+
+fn build_tool_definitions() -> Vec<ToolDefinition> {
     let mut definitions = vec![
         graph_scoped(def_search()),
         graph_scoped(def_search_batch()),
@@ -739,11 +752,12 @@ pub fn partition_tool_areas(
 
 /// The names of the tools in `area`, as `tools/list` can list them.
 pub fn tools_in_area(area: &str) -> Vec<String> {
-    get_tool_definitions()
-        .into_iter()
-        .filter(|d| !is_hidden_tool(d))
-        .map(|d| d.name)
-        .filter(|name| !CORE_TOOLS.contains(&name.as_str()) && tool_area(name) == area)
+    registered_tool_definitions()
+        .iter()
+        .filter(|definition| !is_hidden_tool(definition))
+        .map(|definition| definition.name.as_str())
+        .filter(|name| !CORE_TOOLS.contains(name) && tool_area(name) == area)
+        .map(str::to_owned)
         .collect()
 }
 
@@ -837,23 +851,26 @@ pub fn get_listed_tool_definitions(
     revealed_areas: &std::collections::BTreeSet<String>,
     disabled_areas: &std::collections::BTreeSet<String>,
 ) -> Vec<ToolDefinition> {
-    let mut definitions = get_tool_definitions();
-    definitions.retain(|d| !is_hidden_tool(d) && !is_disabled_tool(&d.name, disabled_areas));
+    let all = toolset == crate::config::Toolset::Full
+        || revealed_areas.contains("all")
+        || enabled_tool_areas(disabled_areas).all(|(area, _)| revealed_areas.contains(area));
+    let mut definitions: Vec<_> = registered_tool_definitions()
+        .iter()
+        .filter(|definition| {
+            let name = definition.name.as_str();
+            !is_hidden_tool(definition)
+                && !is_disabled_tool(name, disabled_areas)
+                && (all || CORE_TOOLS.contains(&name) || revealed_areas.contains(tool_area(name)))
+        })
+        .cloned()
+        .collect();
     if !disabled_areas.is_empty() {
         for definition in &mut definitions {
             definition.description =
                 without_disabled_references(&definition.description, disabled_areas);
         }
     }
-    if toolset == crate::config::Toolset::Full {
-        return definitions;
-    }
-    let all = revealed_areas.contains("all")
-        || enabled_tool_areas(disabled_areas).all(|(area, _)| revealed_areas.contains(area));
     if !all {
-        definitions.retain(|d| {
-            CORE_TOOLS.contains(&d.name.as_str()) || revealed_areas.contains(tool_area(&d.name))
-        });
         definitions.push(def_more(disabled_areas));
     }
     definitions
@@ -862,7 +879,7 @@ pub fn get_listed_tool_definitions(
 /// True when a definition is marked `anthropic/alwaysLoad` — i.e. its schema
 /// is loaded into the model's context immediately, rather than being deferred
 /// and fetched on demand (via `ToolSearch`).
-pub(crate) fn is_always_load(def: &ToolDefinition) -> bool {
+fn is_always_load(def: &ToolDefinition) -> bool {
     def.meta
         .as_ref()
         .and_then(|m| m.get("anthropic/alwaysLoad"))
@@ -881,9 +898,10 @@ pub(crate) fn is_always_load(def: &ToolDefinition) -> bool {
 /// the whole `tools/list` payload assumed every schema was resident, which
 /// over-stated the up-front context cost by more than an order of magnitude.
 pub fn get_always_load_tool_definitions() -> Vec<ToolDefinition> {
-    get_tool_definitions()
-        .into_iter()
-        .filter(is_always_load)
+    registered_tool_definitions()
+        .iter()
+        .filter(|definition| is_always_load(definition))
+        .cloned()
         .collect()
 }
 
@@ -891,7 +909,6 @@ pub fn get_always_load_tool_definitions() -> Vec<ToolDefinition> {
 /// cached after the first check so we don't fork a subprocess on every
 /// `tools/list` request.
 pub fn ast_grep_available() -> bool {
-    use std::sync::OnceLock;
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
         std::process::Command::new("ast-grep")
@@ -3895,6 +3912,32 @@ mod tests {
     /// one is a fixed cost for the whole session. `tokensave_dependencies`
     /// was 1.9 KB because it listed every manifest and lockfile name. Details
     /// like that belong in the tool result or in the parameter that needs them.
+    #[test]
+    fn tool_catalogue_keeps_session_policy_out_of_shared_schemas() {
+        use std::collections::BTreeSet;
+
+        use crate::config::Toolset;
+
+        let empty = BTreeSet::new();
+        let core = get_listed_tool_definitions(Toolset::Core, &empty, &empty);
+        let full = get_listed_tool_definitions(Toolset::Full, &empty, &empty);
+        assert!(full.len() > core.len());
+
+        let revealed = BTreeSet::from(["analysis".to_string()]);
+        let disabled = BTreeSet::from(["edit".to_string()]);
+        let scoped = get_listed_tool_definitions(Toolset::Core, &revealed, &disabled);
+        assert!(scoped.iter().any(|tool| tool.name == "tokensave_verify"));
+        assert!(!scoped.iter().any(|tool| tool_area(&tool.name) == "edit"));
+
+        let mut owned = get_tool_definitions();
+        owned[0].input_schema = Value::Null;
+        owned[0].description.clear();
+        let current_core = get_listed_tool_definitions(Toolset::Core, &empty, &empty);
+        let current_full = get_listed_tool_definitions(Toolset::Full, &empty, &empty);
+        assert_eq!(json!(current_core), json!(core));
+        assert_eq!(json!(current_full), json!(full));
+    }
+
     #[test]
     fn tool_descriptions_stay_within_their_byte_budget() {
         for definition in get_tool_definitions() {
