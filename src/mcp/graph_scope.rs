@@ -1,9 +1,14 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::task::JoinError;
+use tokio::task::JoinSet;
 
 use crate::errors::{Result, TokenSaveError};
 use crate::mcp::tools::{add_count, mark_truncated, rerender_json, truncate_response, ToolResult};
@@ -97,6 +102,51 @@ impl GraphSelector {
     }
 }
 
+// A federated request opens a separate graph per root. Bound both index
+// opens and Git discovery processes, including on runtimes without a stdio
+// request limit.
+const MAX_CONCURRENT_FEDERATED_ROOTS: usize = 4;
+
+/// Runs independent root operations with a bounded in-flight set. Dropping
+/// the request aborts the remaining workers via JoinSet.
+pub(crate) async fn map_federated_roots<T, F, Fut>(
+    roots: &[PathBuf],
+    mut run: F,
+) -> Vec<(usize, std::result::Result<T, JoinError>)>
+where
+    T: Send + 'static,
+    F: FnMut(PathBuf) -> Fut,
+    Fut: Future<Output = T> + Send + 'static,
+{
+    let mut pending = roots.iter().enumerate();
+    let mut tasks = JoinSet::new();
+    let mut positions = HashMap::new();
+    let mut results = Vec::with_capacity(roots.len());
+
+    loop {
+        while tasks.len() < MAX_CONCURRENT_FEDERATED_ROOTS {
+            let Some((position, root)) = pending.next() else {
+                break;
+            };
+            let task = tasks.spawn(run(root.clone()));
+            positions.insert(task.id(), position);
+        }
+        let Some(result) = tasks.join_next_with_id().await else {
+            break;
+        };
+        let (id, result) = match result {
+            Ok((id, output)) => (id, Ok(output)),
+            Err(error) => (error.id(), Err(error)),
+        };
+        if let Some(position) = positions.remove(&id) {
+            results.push((position, result));
+        }
+    }
+
+    results.sort_unstable_by_key(|(position, _)| *position);
+    results
+}
+
 /// Drops roots that are worktrees of a repository already named.
 ///
 /// Worktrees of one repo share a `git rev-parse --git-common-dir`, and each
@@ -116,13 +166,15 @@ impl GraphSelector {
 /// A root that is not a git repository, or where git is unavailable, is never
 /// collapsed: without the signal there is no evidence they are the same
 /// source, and guessing would drop a genuinely distinct project.
-pub(crate) fn collapse_worktree_roots(roots: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+pub(crate) async fn collapse_worktree_roots(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let discoveries = map_federated_roots(roots, git_common_dir).await;
     let mut seen_common_dirs: HashSet<PathBuf> = HashSet::new();
     let mut kept = Vec::new();
     let mut collapsed = Vec::new();
 
-    for root in roots {
-        match git_common_dir(&root) {
+    for (position, discovery) in discoveries {
+        let root = roots[position].clone();
+        match discovery.ok().flatten() {
             Some(common) => {
                 if seen_common_dirs.insert(common) {
                     kept.push(root);
@@ -138,12 +190,14 @@ pub(crate) fn collapse_worktree_roots(roots: Vec<PathBuf>) -> (Vec<PathBuf>, Vec
 
 /// The repository a checkout belongs to, as an absolute path, or `None` when
 /// the path is not in a git repository or git cannot be run.
-fn git_common_dir(root: &Path) -> Option<PathBuf> {
-    let output = std::process::Command::new("git")
-        .stdin(std::process::Stdio::null())
+async fn git_common_dir(root: PathBuf) -> Option<PathBuf> {
+    let output = tokio::process::Command::new("git")
+        .stdin(Stdio::null())
         .args(["rev-parse", "--git-common-dir"])
-        .current_dir(root)
+        .current_dir(&root)
+        .kill_on_drop(true)
         .output()
+        .await
         .ok()?;
     if !output.status.success() {
         return None;
@@ -155,7 +209,7 @@ fn git_common_dir(root: &Path) -> Option<PathBuf> {
     } else {
         root.join(path)
     };
-    absolute.canonicalize().ok()
+    tokio::fs::canonicalize(absolute).await.ok()
 }
 
 pub(crate) struct GraphIdentity {
@@ -1006,6 +1060,103 @@ mod tests {
 
     const RAW_ID: &str = "function:0123456789abcdef0123456789abcdef";
     const MISSING_ID: &str = "function:ffffffffffffffffffffffffffffffff";
+
+    #[tokio::test]
+    async fn federated_workers_stay_bounded_and_return_in_input_order() {
+        use tokio::sync::mpsc;
+        use tokio::sync::Semaphore;
+
+        let count = MAX_CONCURRENT_FEDERATED_ROOTS + 1;
+        let roots: Vec<_> = (0..count).map(|i| PathBuf::from(i.to_string())).collect();
+        let permits: Vec<_> = (0..count)
+            .map(|_| std::sync::Arc::new(Semaphore::new(0)))
+            .collect();
+        let worker_permits = permits.clone();
+        let (started, mut launched) = mpsc::unbounded_channel();
+        let request = tokio::spawn(async move {
+            map_federated_roots(&roots, |root| {
+                let position = root.to_string_lossy().parse::<usize>().unwrap();
+                let permit = worker_permits[position].clone();
+                let started = started.clone();
+                async move {
+                    started.send(position).unwrap();
+                    let _permit = permit.acquire_owned().await.unwrap();
+                    position
+                }
+            })
+            .await
+        });
+
+        let first_group = async {
+            let mut observed = HashSet::new();
+            for _ in 0..MAX_CONCURRENT_FEDERATED_ROOTS {
+                observed.insert(launched.recv().await.unwrap());
+            }
+            observed
+        };
+        let timeout = std::time::Duration::from_secs(5);
+        let observed = tokio::time::timeout(timeout, first_group).await.unwrap();
+        assert_eq!(observed, (0..MAX_CONCURRENT_FEDERATED_ROOTS).collect());
+        assert!(launched.try_recv().is_err());
+
+        // Releasing root 1 allows the final root to start even as root 0 waits.
+        permits[1].add_permits(1);
+        assert_eq!(
+            tokio::time::timeout(timeout, launched.recv())
+                .await
+                .unwrap(),
+            Some(MAX_CONCURRENT_FEDERATED_ROOTS)
+        );
+        for permit in permits {
+            permit.add_permits(1);
+        }
+        let results = tokio::time::timeout(timeout, request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(results.len(), count);
+        for (expected, (position, result)) in results.into_iter().enumerate() {
+            assert_eq!(position, expected);
+            assert_eq!(result.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_federation_drops_in_flight_workers() {
+        use tokio::sync::mpsc;
+
+        let (started, mut launched) = mpsc::unbounded_channel();
+        let request = tokio::spawn(async move {
+            let roots = vec![PathBuf::from("first"); MAX_CONCURRENT_FEDERATED_ROOTS + 1];
+            map_federated_roots(&roots, |_| {
+                let started = started.clone();
+                async move {
+                    started.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                    drop(started);
+                }
+            })
+            .await
+        });
+
+        let timeout = std::time::Duration::from_secs(5);
+        for _ in 0..MAX_CONCURRENT_FEDERATED_ROOTS {
+            assert_eq!(
+                tokio::time::timeout(timeout, launched.recv())
+                    .await
+                    .unwrap(),
+                Some(())
+            );
+        }
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            tokio::time::timeout(timeout, launched.recv())
+                .await
+                .unwrap(),
+            None
+        );
+    }
 
     fn error_text<T>(result: crate::errors::Result<T>) -> String {
         match result {

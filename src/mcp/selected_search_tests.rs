@@ -298,6 +298,57 @@ async fn indexed_repo_with_shared_path(marker: &str) -> tempfile::TempDir {
 }
 
 #[tokio::test]
+async fn federated_search_keeps_first_checkout_and_reports_partial_failure() {
+    let first = indexed_repo_with_shared_path("first_marker").await;
+    let second = indexed_repo_with_shared_path("second_marker").await;
+    let extra = tempfile::tempdir().expect("create fixture directory");
+    let linked = extra.path().join("linked");
+    let missing = extra.path().join("missing");
+    git(
+        first.path(),
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().expect("UTF-8 path"),
+        ],
+    );
+
+    let server = McpServer::new_without_project(Vec::new()).await;
+    let response = call_json(
+        &server,
+        "tokensave_search",
+        json!({
+            "query": "shared_symbol",
+            "format": "json",
+            "graph_root": [first.path(), &missing, &linked, first.path(), second.path()],
+        }),
+    )
+    .await;
+    let content = response["result"]["content"].as_array().expect("content");
+    assert_eq!(content.len(), 3, "{content:?}");
+    let header = content[0]["text"].as_str().expect("roots summary");
+    assert!(header.contains("collapsed 2 worktree(s)"), "{header}");
+    let results: Vec<Value> =
+        serde_json::from_str(content[1]["text"].as_str().expect("matches")).expect("parse matches");
+    assert_eq!(results.len(), 2);
+    for (result, root) in results.iter().zip([first.path(), second.path()]) {
+        let canonical = root.canonicalize().expect("canonical project");
+        let project = crate::mcp::graph_scope::normalize_provenance_path(
+            canonical.to_str().expect("UTF-8 project path"),
+        );
+        assert_eq!(result["graph_root"], project);
+    }
+    let warning = content[2]["text"].as_str().expect("warning");
+    assert!(
+        warning.contains("1 root(s) could not be queried"),
+        "{warning}"
+    );
+    assert!(warning.contains("missing"), "{warning}");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn federated_search_and_files_identify_graph_root_and_preserve_single_root() {
     let repo_a = indexed_repo_with_shared_path("alpha_marker").await;
     let repo_b = indexed_repo_with_shared_path("beta_marker").await;

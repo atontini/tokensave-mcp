@@ -23,16 +23,16 @@ use crate::tokensave::{BranchLease, TokenSave};
 
 use super::constants::RESOURCE_TEMPLATES_LIST_METHOD;
 use super::graph_scope::{
-    collapse_worktree_roots, decode_selected_inputs, merge_federated_results, qualify_result,
-    select_federated_graph, select_graph, validate_local_inputs, GraphSelection, GraphSelector,
-    FEDERATABLE_TOOLS,
+    collapse_worktree_roots, decode_selected_inputs, map_federated_roots, merge_federated_results,
+    qualify_result, select_federated_graph, select_graph, validate_local_inputs, GraphSelection,
+    GraphSelector, FEDERATABLE_TOOLS,
 };
 use super::tools::{
     baseline_policy, cap_baseline, disabled_area_message, dispatch_tool_call,
     get_listed_tool_definitions, get_tool_definitions, is_always_load, is_disabled_tool,
     is_graph_scoped_tool, is_hidden_tool, is_read_only_tool, is_selectorless_local_graph_tool,
     is_tool_area, request_overhead_tokens, schema_overhead_tokens, settle_session_debt, tool_area,
-    without_disabled_references, SessionState, CORE_TOOLS, MORE_TOOL, TOOL_AREAS,
+    without_disabled_references, SessionState, ToolResult, CORE_TOOLS, MORE_TOOL, TOOL_AREAS,
 };
 use super::transport::{ErrorCode, JsonRpcRequest, JsonRpcResponse};
 
@@ -1110,59 +1110,55 @@ impl McpServer {
         arguments: &Value,
         selection: &super::graph_scope::GraphSelection,
     ) -> JsonRpcResponse {
-        let (kept, collapsed) = collapse_worktree_roots(selection.roots.clone());
+        let (kept, collapsed) = collapse_worktree_roots(&selection.roots).await;
         crate::debug_log::event(
             crate::debug_log::Level::Debug,
             "mcp",
             "graph_selected",
             || json!({ "selection": "federated", "roots": kept.len(), "branch_requested": selection.branch.is_some() }),
         );
-        let branch = selection.branch.clone();
-        let own_projects = self.grant_projects(tool_name).await;
-
-        let mut parts: Vec<(String, crate::mcp::tools::ToolResult)> = Vec::new();
-        let mut failures: Vec<String> = Vec::new();
-
-        for root in kept {
+        let own_projects = Arc::new(self.grant_projects(tool_name).await);
+        let tool_name: Arc<str> = Arc::from(tool_name);
+        let arguments = Arc::new(arguments.clone());
+        let outcomes = map_federated_roots(&kept, |root| {
+            let server = Arc::clone(self);
+            let name = Arc::clone(&tool_name);
+            let arguments = Arc::clone(&arguments);
+            let own_projects = Arc::clone(&own_projects);
             let selector = GraphSelector {
-                root: root.clone(),
-                branch: branch.clone(),
+                root,
+                branch: selection.branch.clone(),
             };
-            let selected = match select_federated_graph(selector, self.served_root()).await {
-                Ok(selected) => selected,
-                Err(error) => {
-                    failures.push(format!("{}: {error}", root.display()));
-                    continue;
-                }
-            };
-            let mut root_args = arguments.clone();
-            if let Err(error) = decode_selected_inputs(&selected, &mut root_args) {
-                failures.push(format!("{}: {error}", root.display()));
-                continue;
+            async move {
+                let selected = select_federated_graph(selector, server.served_root()).await?;
+                let mut root_args = arguments.as_ref().clone();
+                decode_selected_inputs(&selected, &mut root_args)?;
+                let mut result = dispatch_tool_call(
+                    &selected.cg,
+                    &name,
+                    root_args,
+                    None,
+                    None,
+                    true,
+                    is_listed_project(&own_projects, selected.cg.project_root()),
+                    Some(&server.session_state),
+                )
+                .await?;
+                qualify_result(&selected, &mut result).await?;
+                Ok::<(String, ToolResult), TokenSaveError>((selected.provenance_root, result))
             }
-            let outcome = dispatch_tool_call(
-                &selected.cg,
-                tool_name,
-                root_args,
-                None,
-                None,
-                true,
-                is_listed_project(&own_projects, selected.cg.project_root()),
-                Some(&self.session_state),
-            )
-            .await;
-            let mut result = match outcome {
-                Ok(result) => result,
-                Err(error) => {
-                    failures.push(format!("{}: {error}", root.display()));
-                    continue;
-                }
-            };
-            if let Err(error) = qualify_result(&selected, &mut result).await {
-                failures.push(format!("{}: {error}", root.display()));
-                continue;
+        })
+        .await;
+
+        let mut parts = Vec::new();
+        let mut failures = Vec::new();
+        for (position, outcome) in outcomes {
+            let root = kept[position].display();
+            match outcome {
+                Ok(Ok(part)) => parts.push(part),
+                Ok(Err(error)) => failures.push(format!("{root}: {error}")),
+                Err(error) => failures.push(format!("{root}: {error}")),
             }
-            parts.push((selected.provenance_root.clone(), result));
         }
 
         if parts.is_empty() {
