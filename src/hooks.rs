@@ -3340,10 +3340,52 @@ pub fn evaluate_kilo_pre_tool_use(raw: &str) -> Option<String> {
 /// hook, and so does a payload that is not the plugin's envelope: the
 /// guardrail fails open.
 pub fn evaluate_kilo_pre_tool_use_with_env(raw: &str, env: &HookEnv) -> Option<String> {
-    let mut event = serde_json::from_str::<Value>(raw).ok()?;
+    let event = serde_json::from_str::<Value>(raw).ok()?;
+    evaluate_shell_plugin_event(event, env, false)
+}
+
+/// Runs the OpenCode pre-tool hook over stdin, preserving the plugin's exit
+/// status protocol. A blocked call returns 2 and reports the reason on stderr.
+pub fn hook_opencode_pre_tool_use() -> i32 {
+    let mut raw = String::new();
+    let read = std::io::stdin()
+        .take(constants::OPENCODE_STDIN_LIMIT_BYTES + 1)
+        .read_to_string(&mut raw);
+    if read.is_err() || raw.len() as u64 > constants::OPENCODE_STDIN_LIMIT_BYTES {
+        return 0;
+    }
+    if let Some(reason) = evaluate_opencode_pre_tool_use(&raw) {
+        eprintln!("{reason}");
+        return 2;
+    }
+    0
+}
+
+/// Evaluates an OpenCode plugin event in the current process environment.
+/// Malformed input and the plugin's empty probe pass through.
+pub fn evaluate_opencode_pre_tool_use(raw: &str) -> Option<String> {
+    evaluate_opencode_pre_tool_use_with_env(raw, &HookEnv::from_runtime())
+}
+
+/// Evaluates an OpenCode plugin event with an explicit environment snapshot.
+/// The V2 `shell` tool uses the V1 `bash` guardrail and working-directory rules.
+pub fn evaluate_opencode_pre_tool_use_with_env(raw: &str, env: &HookEnv) -> Option<String> {
+    let event = serde_json::from_str::<Value>(raw).ok()?;
+    evaluate_shell_plugin_event(event, env, true)
+}
+
+fn evaluate_shell_plugin_event(
+    mut event: Value,
+    env: &HookEnv,
+    accept_opencode_shell: bool,
+) -> Option<String> {
     let tool = event
         .get(constants::KILO_TOOL_KEY)
         .and_then(Value::as_str)?;
+    let tool = match tool {
+        constants::OPENCODE_SHELL_TOOL if accept_opencode_shell => constants::KILO_BASH_TOOL,
+        tool => tool,
+    };
     let mut tool_input = match event.get(constants::KILO_ARGS_KEY) {
         Some(Value::Object(args)) => Value::Object(args.clone()),
         _ => serde_json::json!({}),
@@ -4335,6 +4377,45 @@ mod kilo_guardrail_tests {
 
     fn kilo_event(tool: &str, args: &serde_json::Value, cwd: &Path) -> String {
         json!({ "tool": tool, "args": args, "cwd": cwd.to_string_lossy() }).to_string()
+    }
+
+    #[test]
+    fn opencode_v2_shell_uses_the_same_guardrail_as_v1_bash() {
+        let (_tmp, root) = project();
+        let env = env_rooted_at(&root);
+        let args = json!({"command": "rg my_function src"});
+        let v1 = kilo_event("bash", &args, &root);
+        let v2 = kilo_event("shell", &args, &root);
+        let blocked = evaluate_kilo_pre_tool_use_with_env(&v1, &env);
+        assert!(
+            blocked.is_some(),
+            "fixture shell command should be redirected"
+        );
+        assert_eq!(
+            super::evaluate_opencode_pre_tool_use_with_env(&v1, &env),
+            blocked
+        );
+        assert_eq!(
+            super::evaluate_opencode_pre_tool_use_with_env(&v2, &env),
+            blocked
+        );
+        assert_eq!(evaluate_kilo_pre_tool_use_with_env(&v2, &env), None);
+    }
+
+    #[test]
+    fn opencode_probe_invalid_events_and_unhandled_tools_pass() {
+        let env = HookEnv::default();
+        for raw in [
+            "{}",
+            "not JSON",
+            "[]",
+            r#"{"tool":"read","args":{"path":"src/lib.rs"}}"#,
+        ] {
+            assert_eq!(
+                super::evaluate_opencode_pre_tool_use_with_env(raw, &env),
+                None
+            );
+        }
     }
 
     #[test]

@@ -372,3 +372,9 @@ pub(super) const KILO_GREP_INCLUDE_KEY: &str = "include";
 
 /// Kilo's `bash` working directory argument.
 pub(super) const KILO_BASH_WORKDIR_KEY: &str = "workdir";
+
+/// OpenCode V2 name for the native shell tool.
+pub(super) const OPENCODE_SHELL_TOOL: &str = "shell";
+
+/// Largest OpenCode plugin event the stdin adapter reads.
+pub(super) const OPENCODE_STDIN_LIMIT_BYTES: u64 = 1024 * 1024;
