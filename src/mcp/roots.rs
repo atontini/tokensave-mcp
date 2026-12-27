@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 /// How long a call waits for the client to answer `roots/list`. A client
 /// answers it without user interaction, so this only bounds a client that
@@ -30,15 +30,16 @@ const ROOTS_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub(crate) struct ClientRequests {
     /// Where request lines go; set while the serve loop runs.
-    outbound: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    outbound: Mutex<Option<mpsc::Sender<String>>>,
     /// The calls waiting for an answer, by request id.
     pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     next_id: AtomicU64,
+    pub(crate) awaiting_answer: Notify,
 }
 
 impl ClientRequests {
     /// Starts sending requests through `outbound`.
-    pub(crate) fn connect(&self, outbound: mpsc::UnboundedSender<String>) {
+    pub(crate) fn connect(&self, outbound: mpsc::Sender<String>) {
         if let Ok(mut slot) = self.outbound.lock() {
             *slot = Some(outbound);
         }
@@ -54,17 +55,18 @@ impl ClientRequests {
         }
     }
 
+    /// Whether a saturated reader must keep looking for a client response.
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.lock().is_ok_and(|pending| !pending.is_empty())
+    }
+
     /// Hands `line` to the call waiting for it when it answers a pending
     /// request. `false` means it is not such an answer and is handled as an
     /// incoming request.
     pub(crate) fn deliver(&self, line: &str) -> bool {
         // A session that never asked has nothing pending, so its requests are
         // not parsed twice.
-        if self
-            .pending
-            .lock()
-            .map_or(true, |pending| pending.is_empty())
-        {
+        if !self.has_pending() {
             return false;
         }
         let Ok(message) = serde_json::from_str::<Value>(line) else {
@@ -96,8 +98,10 @@ impl ClientRequests {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (waiter, answer) = oneshot::channel();
         self.pending.lock().ok()?.insert(id, waiter);
+        self.awaiting_answer.notify_one();
+        let pending = PendingRequest { owner: self, id };
         let line = json!({ "jsonrpc": "2.0", "id": id, "method": method });
-        let answer = if outbound.send(format!("{line}\n")).is_ok() {
+        let answer = if outbound.try_send(format!("{line}\n")).is_ok() {
             tokio::time::timeout(ROOTS_TIMEOUT, answer)
                 .await
                 .ok()
@@ -105,10 +109,7 @@ impl ClientRequests {
         } else {
             None
         };
-        // Answered, timed out or unsent: the entry must not outlive the call.
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.remove(&id);
-        }
+        drop(pending);
         answer?.get("result").cloned()
     }
 
@@ -122,6 +123,20 @@ impl ClientRequests {
                 .filter_map(|root| root.get("uri")?.as_str().map(str::to_owned))
                 .collect(),
         )
+    }
+}
+
+/// Removes the pending entry when the request finishes or is cancelled.
+struct PendingRequest<'a> {
+    owner: &'a ClientRequests,
+    id: u64,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.owner.pending.lock() {
+            pending.remove(&self.id);
+        }
     }
 }
 

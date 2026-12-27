@@ -774,3 +774,34 @@ fn a_standalone_host_initializes_and_queries_without_the_cli() {
         "the new project is registered"
     );
 }
+
+#[test]
+fn transport_drains_a_burst_of_responses_after_stdin_closes() {
+    let dir = tempfile::tempdir().expect("temporary workspace");
+    let requests: Vec<_> = (1..=48)
+        .map(|id| json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"}))
+        .collect();
+    let input = session(&[], &requests);
+    let mut child = server(dir.path(), dir.path())
+        .spawn()
+        .expect("spawn server");
+    let stderr = drain(child.stderr.take().expect("stderr"));
+    // The small input fits in the pipe. Leave stdout unread while sending
+    // requests so the server can encounter a blocked output consumer.
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("write request burst");
+    let stdout = drain(child.stdout.take().expect("stdout"));
+    let status = wait_with_timeout(&mut child);
+    let stderr = stderr.join().expect("stderr reader");
+    let stdout = stdout.join().expect("stdout reader");
+
+    assert!(status.success(), "{stderr}");
+    assert!(response(&stdout, 0)["result"]["serverInfo"].is_object());
+    for id in 1..=48 {
+        assert!(response(&stdout, id)["result"]["tools"].is_array());
+    }
+}

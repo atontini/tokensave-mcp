@@ -3,7 +3,10 @@
 //! Provides serialization and deserialization of JSON-RPC 2.0 messages
 //! used to communicate between the MCP client and server over stdio.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 /// A JSON-RPC 2.0 request received from the client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +62,20 @@ impl JsonRpcResponse {
             id,
             result: Some(result),
             error: None,
+        }
+    }
+
+    /// Signals that the client can retry a request once the queue drains.
+    pub(super) fn overloaded(id: serde_json::Value) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code: -32000,
+                message: "MCP input queue is full; retry the request".to_string(),
+                data: None,
+            }),
         }
     }
 
@@ -169,6 +186,84 @@ pub trait McpWriter: Send {
 /// host cannot make the server buffer an unterminated line until it runs out
 /// of memory.
 pub const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The capacity of a queue between the reader, handler, and writer tasks.
+const QUEUE_MESSAGES: usize = 32;
+
+/// Each queue can retain two maximum-sized stdio frames, or more small ones.
+const QUEUE_BYTES: usize = 2 * MAX_LINE_BYTES;
+
+/// An admitted line, carrying its byte reservation until it is consumed.
+pub(super) struct QueuedLine {
+    pub(super) text: Box<str>,
+    _bytes: OwnedSemaphorePermit,
+}
+
+/// A channel with separate bounds for the number and total bytes of its lines.
+#[derive(Clone)]
+pub(super) struct LineSender {
+    tx: mpsc::Sender<QueuedLine>,
+    bytes: Arc<Semaphore>,
+}
+
+impl LineSender {
+    pub(super) fn channel() -> (Self, mpsc::Receiver<QueuedLine>) {
+        let (tx, rx) = mpsc::channel(QUEUE_MESSAGES);
+        let sender = Self {
+            tx,
+            bytes: Arc::new(Semaphore::new(QUEUE_BYTES)),
+        };
+        (sender, rx)
+    }
+
+    pub(super) async fn reserve(
+        &self,
+        len: usize,
+    ) -> Option<(mpsc::Permit<'_, QueuedLine>, OwnedSemaphorePermit)> {
+        let size = u32::try_from(len.max(1)).ok()?;
+        if len > QUEUE_BYTES {
+            return None;
+        }
+        let slot = self.tx.reserve().await.ok()?;
+        let bytes = Arc::clone(&self.bytes)
+            .acquire_many_owned(size)
+            .await
+            .ok()?;
+        Some((slot, bytes))
+    }
+
+    pub(super) fn try_reserve(
+        &self,
+        len: usize,
+    ) -> Option<(mpsc::Permit<'_, QueuedLine>, OwnedSemaphorePermit)> {
+        let size = u32::try_from(len.max(1)).ok()?;
+        let slot = self.tx.try_reserve().ok()?;
+        let bytes = Arc::clone(&self.bytes).try_acquire_many_owned(size).ok()?;
+        Some((slot, bytes))
+    }
+
+    pub(super) fn enqueue(
+        (slot, bytes): (mpsc::Permit<'_, QueuedLine>, OwnedSemaphorePermit),
+        text: String,
+    ) {
+        slot.send(QueuedLine {
+            text: text.into_boxed_str(),
+            _bytes: bytes,
+        });
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    pub(super) async fn closed(&self) {
+        self.tx.closed().await;
+    }
+
+    pub(super) fn has_lines(&self) -> bool {
+        self.bytes.available_permits() < QUEUE_BYTES
+    }
+}
 
 /// Reads newline-terminated lines with a per-line size cap.
 ///
@@ -436,6 +531,41 @@ impl McpWriter for ChannelWriter {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn queue_applies_slot_and_byte_backpressure_until_consumed() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let sender = LineSender {
+            tx,
+            bytes: Arc::new(Semaphore::new(8)),
+        };
+        let first = sender.try_reserve(6).expect("first slot");
+        LineSender::enqueue(first, "123456".to_string());
+        assert!(sender.try_reserve(3).is_none());
+        let next = sender.try_reserve(2).expect("second slot");
+        assert!(sender.try_reserve(1).is_none());
+        LineSender::enqueue(next, "78".to_string());
+
+        let first = rx.recv().await.expect("first line");
+        assert_eq!(first.text.as_ref(), "123456");
+        assert!(sender.try_reserve(1).is_none());
+        drop(first);
+
+        let next = sender.reserve(6).await.expect("returned capacity");
+        LineSender::enqueue(next, "abcdef".to_string());
+        assert_eq!(rx.recv().await.expect("second line").text.as_ref(), "78");
+        assert_eq!(rx.recv().await.expect("third line").text.as_ref(), "abcdef");
+    }
+
+    #[test]
+    fn overload_error_keeps_the_request_id() {
+        let response = JsonRpcResponse::overloaded(json!("request-87"));
+        assert_eq!(response.id, json!("request-87"));
+        assert!(response.result.is_none());
+        let error = response.error.expect("overload error");
+        assert_eq!(error.code, -32000);
+        assert!(error.message.contains("retry"));
+    }
 
     #[test]
     fn test_parse_jsonrpc_request() {

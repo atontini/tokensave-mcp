@@ -34,7 +34,7 @@ use super::tools::{
     is_tool_area, request_overhead_tokens, schema_overhead_tokens, settle_session_debt, tool_area,
     without_disabled_references, SessionState, CORE_TOOLS, MORE_TOOL, TOOL_AREAS,
 };
-use super::transport::{ErrorCode, JsonRpcRequest, JsonRpcResponse};
+use super::transport::{ErrorCode, JsonRpcRequest, JsonRpcResponse, LineSender, MAX_LINE_BYTES};
 
 // Selector-less local graph tools are refused after tracked-branch drift.
 // The refused set is derived at server construction from the tool registry
@@ -2755,198 +2755,105 @@ impl McpServer {
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("failed to register SIGTERM handler");
 
-        // The reader runs in its own task so the loop can answer a request
-        // while the next one is still arriving. `read_line` is not
-        // cancellation-safe — a half-read line would be lost if the future
-        // were dropped — so it must never be polled from a `select!`.
-        let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel();
-        // The client's answer to a request of this server (`roots/list`) is
-        // handed to the waiting call here rather than queued for the loop,
-        // which may be stuck behind that call: running it inline, or waiting
-        // for a concurrency permit that the waiting calls hold.
+        #[cfg(unix)]
+        let terminate = async { sigterm.recv().await };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+        tokio::pin!(terminate);
+        let interruption = async {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = &mut terminate => {},
+                () = crate::cancel::cancelled() => {},
+            }
+        };
+        tokio::pin!(interruption);
+
+        let (lines, mut incoming) = LineSender::channel();
+        let (responses, mut outgoing) = LineSender::channel();
+        let (requests, mut client_requests) = tokio::sync::mpsc::channel(MAX_CONCURRENT_READS + 1);
+        self.client_requests.connect(requests);
+
+        // A single writer can drain responses even when the dispatcher waits
+        // for a read permit or handles a tool call inline. Client requests are
+        // given priority so a roots lookup does not wait behind queued replies.
+        let server = Arc::clone(self);
+        let mut writer_task = tokio::spawn(async move {
+            let mut writer = writer;
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(line) = client_requests.recv() => {
+                        if !Self::write_frame(&mut writer, &line).await {
+                            break;
+                        }
+                    }
+                    line = outgoing.recv() => {
+                        let Some(line) = line else { break };
+                        server.write_pending_notifications(&mut writer).await;
+                        if !Self::write_frame(&mut writer, &line.text).await {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
         let client_requests = Arc::clone(&self.client_requests);
+        let reader_responses = responses.clone();
         let reader_task = tokio::spawn(async move {
+            // read_line is not cancellation-safe. Only this task reads frames.
             while let Ok(Some(line)) = reader.read_line().await {
                 if client_requests.deliver(&line) {
                     continue;
                 }
-                if line_tx.send(line).is_err() {
+                if !Self::queue_incoming(&lines, &reader_responses, &client_requests, line).await {
                     break;
                 }
             }
+            client_requests.disconnect();
         });
 
-        // Shared with the task that writes this server's requests to the
-        // client, for the same reason: the loop cannot write them while it is
-        // stuck behind the call that sends them.
-        let writer = Arc::new(tokio::sync::Mutex::new(writer));
-        let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        self.client_requests.connect(request_tx);
-        let request_writer = Arc::clone(&writer);
-        let request_task = tokio::spawn(async move {
-            while let Some(line) = request_rx.recv().await {
-                let mut writer = request_writer.lock().await;
-                if writer.write_line(&line).await.is_err() || writer.flush().await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        // Responses come back through a channel so a request handled
-        // concurrently can be written while the loop waits for the next line.
-        let (response_tx, mut response_rx) = tokio::sync::mpsc::unbounded_channel();
-        // Dropped when the client closes the connection, so the channel ends
-        // with the requests still in flight.
-        let mut response_tx = Some(response_tx);
-        // Set when the client closes the connection. The loop then stops
-        // waiting for requests but still answers the ones in flight.
-        let input_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // Bounds how many read-only calls run at once. Each holds its own
-        // scan, so an unbounded fan-out would let a burst of searches read
-        // the whole project several times over.
         let concurrency = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS));
-        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        // The handles of the requests still running, so the shutdown can wait
-        // for them instead of leaving them against a closing database.
-        let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-
+        let mut tasks = tokio::task::JoinSet::new();
         let mut integrity = self.cg.as_ref().map(|cg| {
             crate::db_integrity::Scheduler::new(
                 cg.db_path(),
                 cg.get_config().integrity_interval_secs,
             )
         });
-        'serve: loop {
-            // Maintenance ticks must not restart the user-facing idle deadline.
+        let input_drained = 'serve: loop {
             let mut idle_timer = Box::pin(idle_deadline(idle_timeout));
-            // The inner loop exists only so a deferred idle expiry can re-arm:
-            // a deadline that lands while a detached startup job is still
-            // running is not evidence the server is finished with, so it waits
-            // out another whole window rather than exiting or being ignored.
-            let line: String = 'wait: loop {
-                #[cfg(unix)]
-                {
-                    tokio::select! {
-                        line = async {
-                            if input_closed.load(Ordering::Acquire) {
-                                // The client is gone: no more requests will
-                                // arrive, so this waits for nothing.
-                                std::future::pending::<Option<String>>().await
-                            } else {
-                                line_rx.recv().await
-                            }
-                        } => {
-                            if let Some(line) = line {
-                                break 'wait line;
-                            }
-                            // The client closed the connection. The requests
-                            // already in flight are still answered, and the
-                            // server leaves once they are.
-                            input_closed.store(true, Ordering::Release);
-                            // Dropping the loop's sender lets the response
-                            // channel close once the requests in flight have
-                            // answered, which is what ends the loop.
-                            response_tx = None;
-                        }
-                        response = response_rx.recv() => {
-                            match response {
-                                Some(response) => {
-                                    idle_timer = Box::pin(idle_deadline(idle_timeout));
-                                    let mut writer = writer.lock().await;
-                                    if !self.write_response(&mut *writer, response).await {
-                                        break 'serve;
-                                    }
-                                }
-                                None => break 'serve,
-                            }
-                        }
-                        _ = tokio::signal::ctrl_c() => break 'serve,
-                        _ = sigterm.recv() => break 'serve,
-                        // Set by the process-wide handler in `cancel`, which
-                        // observes a signal the moment it lands rather than
-                        // only while this loop is parked here — and by the
-                        // orphan watchdog, which has no signal to deliver at
-                        // all (#450).
-                        () = crate::cancel::cancelled() => break 'serve,
-                        () = idle_deadline(integrity.as_ref().map(crate::db_integrity::Scheduler::delay)) => {
-                            if let Some(scheduler) = integrity.as_mut() {
-                                let busy = self.startup_work_in_flight() || self.lazy_sync_in_flight()
-                                    || in_flight.load(Ordering::Acquire) > 0
-                                    || self.cg.as_ref().is_some_and(|cg| crate::tokensave::sync_in_progress(cg.project_root()));
-                                if let Err(error) = scheduler.tick(busy).await {
-                                    eprintln!("[tokensave] integrity check: {error}");
-                                }
-                            }
-                        }
-                        () = &mut idle_timer => {
-                            if self.startup_work_in_flight()
-                                || in_flight.load(Ordering::Acquire) > 0
-                            {
-                                idle_timer = Box::pin(idle_deadline(idle_timeout));
-                                continue 'wait;
-                            }
-                            report_idle_exit(idle_timeout);
-                            break 'serve;
+            let line = loop {
+                tokio::select! {
+                    line = incoming.recv() => {
+                        match line {
+                            Some(line) => break line,
+                            None => break 'serve true,
                         }
                     }
-                }
-                #[cfg(not(unix))]
-                {
-                    tokio::select! {
-                        line = async {
-                            if input_closed.load(Ordering::Acquire) {
-                                std::future::pending::<Option<String>>().await
-                            } else {
-                                line_rx.recv().await
-                            }
-                        } => {
-                            match line {
-                                Some(line) => break 'wait line,
-                                None => {
-                                    input_closed.store(true, Ordering::Release);
-                                    // Dropping the loop's sender lets the
-                                    // response channel close once the
-                                    // requests in flight have answered, which
-                                    // is what ends the loop.
-                                    response_tx = None;
-                                    continue 'wait;
-                                }
+                    _ = tasks.join_next(), if !tasks.is_empty() => {
+                        idle_timer = Box::pin(idle_deadline(idle_timeout));
+                    }
+                    () = responses.closed() => break 'serve false,
+                    () = &mut interruption => break 'serve false,
+                    () = idle_deadline(integrity.as_ref().map(crate::db_integrity::Scheduler::delay)) => {
+                        if let Some(scheduler) = integrity.as_mut() {
+                            let busy = self.startup_work_in_flight() || self.lazy_sync_in_flight()
+                                || concurrency.available_permits() < MAX_CONCURRENT_READS
+                                || self.cg.as_ref().is_some_and(|cg| crate::tokensave::sync_in_progress(cg.project_root()));
+                            if let Err(error) = scheduler.tick(busy).await {
+                                eprintln!("[tokensave] integrity check: {error}");
                             }
                         }
-                        response = response_rx.recv() => {
-                            match response {
-                                Some(response) => {
-                                    idle_timer = Box::pin(idle_deadline(idle_timeout));
-                                    let mut writer = writer.lock().await;
-                                    if !self.write_response(&mut *writer, response).await {
-                                        break 'serve;
-                                    }
-                                }
-                                None => break 'serve,
-                            }
+                    }
+                    () = &mut idle_timer => {
+                        if self.startup_work_in_flight() || !tasks.is_empty() || responses.has_lines() {
+                            idle_timer = Box::pin(idle_deadline(idle_timeout));
+                            continue;
                         }
-                        _ = tokio::signal::ctrl_c() => break 'serve,
-                        () = crate::cancel::cancelled() => break 'serve,
-                        () = idle_deadline(integrity.as_ref().map(crate::db_integrity::Scheduler::delay)) => {
-                            if let Some(scheduler) = integrity.as_mut() {
-                                let busy = self.startup_work_in_flight() || self.lazy_sync_in_flight()
-                                    || in_flight.load(Ordering::Acquire) > 0
-                                    || self.cg.as_ref().is_some_and(|cg| crate::tokensave::sync_in_progress(cg.project_root()));
-                                if let Err(error) = scheduler.tick(busy).await {
-                                    eprintln!("[tokensave] integrity check: {error}");
-                                }
-                            }
-                        }
-                        () = &mut idle_timer => {
-                            if self.startup_work_in_flight()
-                                || in_flight.load(Ordering::Acquire) > 0
-                            {
-                                idle_timer = Box::pin(idle_deadline(idle_timeout));
-                                continue 'wait;
-                            }
-                            report_idle_exit(idle_timeout);
-                            break 'serve;
-                        }
+                        report_idle_exit(idle_timeout);
+                        break 'serve false;
                     }
                 }
             };
@@ -2956,97 +2863,76 @@ impl McpServer {
                     eprintln!("[tokensave] integrity check: {error}");
                 }
             }
-            let line = line.trim().to_string();
-            if line.is_empty() {
+            let text = line.text.trim();
+            if text.is_empty() {
                 continue;
             }
 
-            // Parse the incoming JSON
-            let parsed: std::result::Result<JsonRpcRequest, _> = serde_json::from_str(&line);
+            let parsed = match serde_json::from_str::<JsonRpcRequest>(text) {
+                Ok(request) => Ok(request),
+                Err(_) if super::roots::is_response(text) => continue,
+                Err(error) => Err(Self::parse_error(error)),
+            };
+            // Release the queued line's byte reservation once parsed.
+            drop(line);
 
-            let request = match parsed {
-                Ok(request) => request,
-                // A late answer to a request of this server, whose call
-                // stopped waiting: not a request, so it gets no reply.
-                Err(_) if super::roots::is_response(&line) => continue,
-                Err(e) => {
-                    let response = JsonRpcResponse::error(
-                        Value::Null,
-                        ErrorCode::ParseError,
-                        format!("failed to parse JSON-RPC request: {e}"),
-                    );
-                    if !self
-                        .write_response(&mut *writer.lock().await, response)
-                        .await
-                    {
-                        break 'serve;
-                    }
+            let response = match parsed {
+                Ok(request) if self.can_run_concurrently(&request) => {
+                    let permit = tokio::select! {
+                        Ok(permit) = Arc::clone(&concurrency).acquire_owned() => permit,
+                        () = &mut interruption => break 'serve false,
+                        () = responses.closed() => break 'serve false,
+                    };
+                    let server = Arc::clone(self);
+                    let responses = responses.clone();
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        if let Some(response) = server.handle_request(&request).await {
+                            Self::queue_response(&responses, response).await;
+                        }
+                    });
                     continue;
                 }
+                Ok(request) => self.handle_request(&request).await,
+                Err(response) => Some(response),
             };
 
-            // A read-only tool call does not change the index, so it can run
-            // while another request is being answered (#685). Everything else
-            // — an edit, a rename, a sync — still runs alone, in order.
-            if self.can_run_concurrently(&request) {
-                let server = Arc::clone(self);
-                let Some(response_tx) = response_tx.clone() else {
-                    break 'serve;
+            if let Some(response) = response {
+                let sent = tokio::select! {
+                    sent = Self::queue_response(&responses, response) => sent,
+                    () = &mut interruption => false,
                 };
-                let concurrency = Arc::clone(&concurrency);
-                let in_flight = Arc::clone(&in_flight);
-                let Ok(permit) = concurrency.acquire_owned().await else {
-                    break 'serve;
-                };
-                in_flight.fetch_add(1, Ordering::AcqRel);
-                tasks.push(tokio::spawn(async move {
-                    let _permit = permit;
-                    let response = server.handle_request(&request).await;
-                    in_flight.fetch_sub(1, Ordering::AcqRel);
-                    if let Some(response) = response {
-                        let _ = response_tx.send(response);
-                    }
-                }));
-                // Reap the finished ones so the list does not grow with every
-                // request of a long session.
-                tasks.retain(|task| !task.is_finished());
-                continue;
-            }
-
-            let response = self.handle_request(&request).await;
-
-            // Write response (if any) as a single line to stdout
-            if let Some(resp) = response {
-                if !self.write_response(&mut *writer.lock().await, resp).await {
-                    break 'serve;
+                if !sent {
+                    break 'serve false;
                 }
             }
-        }
+        };
 
-        // The reader is parked on the transport and will never return; the
-        // loop is over, so it must not outlive it.
+        // Close both ends before waiting for a worker on interruption or
+        // output failure. On an input half-close, let accepted replies drain.
+        reader_task.abort();
+        self.client_requests.disconnect();
+        if !input_drained {
+            writer_task.abort();
+        }
+        let drain = async {
+            while tasks.join_next().await.is_some() {}
+            drop(responses);
+            let _ = (&mut writer_task).await;
+        };
+        if tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .is_err()
+        {
+            tasks.abort_all();
+            writer_task.abort();
+            while tasks.join_next().await.is_some() {}
+            let _ = writer_task.await;
+            eprintln!("[tokensave] shutdown: stopped stalled MCP requests or output");
+        }
         if let Some(scheduler) = integrity.as_mut() {
             if let Err(error) = scheduler.stop().await {
                 eprintln!("[tokensave] integrity check shutdown: {error}");
-            }
-        }
-        reader_task.abort();
-        self.client_requests.disconnect();
-        request_task.abort();
-        // Requests still running are given a moment to finish: they hold the
-        // database, and the shutdown checkpoints it. A request that does not
-        // finish in time is dropped rather than holding the exit open.
-        if !tasks.is_empty() {
-            let drain = async {
-                for task in tasks.drain(..) {
-                    let _ = task.await;
-                }
-            };
-            if tokio::time::timeout(std::time::Duration::from_secs(5), drain)
-                .await
-                .is_err()
-            {
-                eprintln!("[tokensave] shutdown: dropped a request still in flight");
             }
         }
         self.shutdown().await;
@@ -3093,32 +2979,101 @@ impl McpServer {
         }
     }
 
-    /// Writes one response line. Returns `false` when the transport is gone,
-    /// which ends the serve loop.
-    ///
-    /// Any pending notifications (e.g., version warnings) go out first, so a
-    /// caller that reads one line at a time sees them before the response
-    /// they belong to.
-    async fn write_response(
-        &self,
-        writer: &mut impl super::transport::McpWriter,
-        response: JsonRpcResponse,
+    fn parse_error(error: serde_json::Error) -> JsonRpcResponse {
+        JsonRpcResponse::error(
+            Value::Null,
+            ErrorCode::ParseError,
+            format!("failed to parse JSON-RPC request: {error}"),
+        )
+    }
+
+    /// Keep a normal reader parked at the queue boundary. A roots answer can
+    /// be behind the next request in the same stream. While one is pending,
+    /// refuse excess requests explicitly instead of blocking its delivery.
+    async fn queue_incoming(
+        lines: &LineSender,
+        responses: &LineSender,
+        client: &super::roots::ClientRequests,
+        mut line: String,
     ) -> bool {
-        self.write_pending_notifications(writer).await;
-        let json_line = match serde_json::to_string(&response) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("failed to serialize response: {e}");
-                return true;
+        if line.len() > MAX_LINE_BYTES {
+            line = format!("\"request line exceeds the {MAX_LINE_BYTES} byte limit\"");
+        }
+        loop {
+            if lines.is_closed() {
+                return false;
             }
+            if client.has_pending() {
+                if let Some(reservation) = lines.try_reserve(line.len()) {
+                    LineSender::enqueue(reservation, line);
+                    return true;
+                }
+                let response = match serde_json::from_str::<JsonRpcRequest>(&line) {
+                    Ok(request) if request.is_notification() => {
+                        eprintln!("[tokensave] MCP input queue full while awaiting client response: discarded notification");
+                        return true;
+                    }
+                    Ok(request) => JsonRpcResponse::overloaded(request.id),
+                    Err(_) if super::roots::is_response(&line) || line.trim().is_empty() => {
+                        return true;
+                    }
+                    Err(error) => Self::parse_error(error),
+                };
+                let Some(line) = Self::response_frame(response) else {
+                    return false;
+                };
+                if let Some(reservation) = responses.try_reserve(line.len()) {
+                    LineSender::enqueue(reservation, line);
+                    return true;
+                }
+                eprintln!("[tokensave] MCP input and output queues full: closing connection");
+                return false;
+            }
+            tokio::select! {
+                reservation = lines.reserve(line.len()) => {
+                    let Some(reservation) = reservation else { return false };
+                    LineSender::enqueue(reservation, line);
+                    return true;
+                }
+                () = client.awaiting_answer.notified() => {}
+            }
+        }
+    }
+
+    fn response_frame(response: JsonRpcResponse) -> Option<String> {
+        let mut line = serde_json::to_string(&response)
+            .map_err(|error| eprintln!("failed to serialize response: {error}"))
+            .ok()?;
+        if line.len() > MAX_LINE_BYTES {
+            let error = JsonRpcResponse::error(
+                response.id,
+                ErrorCode::InternalError,
+                format!("response exceeds the {MAX_LINE_BYTES} byte transport limit"),
+            );
+            line = serde_json::to_string(&error).ok()?;
+        }
+        line.push('\n');
+        Some(line)
+    }
+
+    async fn queue_response(sender: &LineSender, response: JsonRpcResponse) -> bool {
+        let Some(line) = Self::response_frame(response) else {
+            return false;
         };
-        let output = format!("{json_line}\n");
-        if let Err(e) = writer.write_line(&output).await {
-            eprintln!("failed to write response: {e}");
+        let Some(reservation) = sender.reserve(line.len()).await else {
+            return false;
+        };
+        LineSender::enqueue(reservation, line);
+        true
+    }
+
+    async fn write_frame(writer: &mut impl super::transport::McpWriter, line: &str) -> bool {
+        if let Err(error) = writer.write_line(line).await {
+            eprintln!("failed to write MCP frame: {error}");
             return false;
         }
-        if let Err(e) = writer.flush().await {
-            eprintln!("failed to flush stdout: {e}");
+        if let Err(error) = writer.flush().await {
+            eprintln!("failed to flush MCP transport: {error}");
             return false;
         }
         true
