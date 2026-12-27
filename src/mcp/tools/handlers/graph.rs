@@ -503,7 +503,12 @@ async fn search_one(
                 !query_ignore.is_ignored(path) && cg.file_matches_language(path, language)
             })
             .collect();
-        cg.search_in_paths(query, probe_limit, &paths).await?
+        // The engine puts definitions before imports only among the candidates
+        // it fetches, so ask for more than the answer needs.
+        let candidate_limit = limit.saturating_mul(5).max(50).max(probe_limit);
+        let mut results = cg.search_in_paths(query, candidate_limit, &paths).await?;
+        results.truncate(probe_limit);
+        results
     };
 
     let truncated = results.len() > limit;

@@ -139,3 +139,78 @@ async fn batch_scoped_search_keeps_only_files_allowed_by_every_filter() {
     assert_eq!(data["results"][0]["count"], 1);
     assert_eq!(data["results"][0]["truncated"], false);
 }
+
+#[tokio::test]
+async fn broad_filter_keeps_definitions_ahead_of_many_imports() {
+    let dir = TempDir::new().expect("create temp dir");
+    fs::create_dir_all(dir.path().join("src")).expect("create fixture directory");
+    for i in 0..45 {
+        fs::write(
+            dir.path().join(format!("src/import_{i:02}.rs")),
+            "use widget::widget;\n",
+        )
+        .expect("write import fixture");
+    }
+    for i in 0..3 {
+        fs::write(
+            dir.path().join(format!("src/definition_{i}.rs")),
+            format!("/// Prepares one of the parts that a page shows to its readers.\npub fn build_widget_number_{i}(first: usize, second: usize) -> usize {{\n    first + second\n}}\n"),
+        )
+        .expect("write definition fixture");
+    }
+    let ts = TokenSave::init(dir.path()).await.expect("init tokensave");
+    ts.index_all().await.expect("index");
+
+    let found = handle_tool_call(
+        &ts,
+        "tokensave_search",
+        json!({"query": "widget", "limit": 10, "format": "json", "path_exclude": ["absent"]}),
+        None,
+        None,
+    )
+    .await
+    .expect("broad filtered search");
+    let data = payload(&found);
+    let kinds: Vec<_> = data
+        .as_array()
+        .expect("search matches")
+        .iter()
+        .map(|hit| hit["kind"].as_str().expect("symbol kind"))
+        .collect();
+    assert_eq!(kinds.len(), 10, "{data}");
+    assert_eq!(kinds[..3], ["function"; 3], "{data}");
+}
+
+#[tokio::test]
+async fn filtered_search_reports_no_match_and_truncation() {
+    let dir = TempDir::new().expect("create temp dir");
+    fs::create_dir_all(dir.path().join("src")).expect("create fixture directory");
+    for i in 0..3 {
+        fs::write(
+            dir.path().join(format!("src/part_{i}.rs")),
+            "pub fn ranked_target() {}\n",
+        )
+        .expect("write function fixture");
+    }
+    let ts = TokenSave::init(dir.path()).await.expect("init tokensave");
+    ts.index_all().await.expect("index");
+
+    for (path, limit, count, truncated) in [
+        ("absent", 2, 0, false),
+        ("src", 2, 2, true),
+        ("src", 3, 3, false),
+    ] {
+        let found = handle_tool_call(
+            &ts,
+            "tokensave_search_batch",
+            json!({"queries": ["ranked_target"], "limit": limit, "path_include": [path]}),
+            None,
+            None,
+        )
+        .await
+        .expect("filtered batch search");
+        let data = payload(&found);
+        assert_eq!(data["results"][0]["count"], count, "{data}");
+        assert_eq!(data["results"][0]["truncated"], truncated, "{data}");
+    }
+}
