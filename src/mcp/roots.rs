@@ -1,9 +1,9 @@
 //! Choosing a project from the MCP client's roots.
 //!
-//! A server started outside every indexed project has no default project
-//! (#606). When the client declared the `roots` capability, a call without
-//! `graph_root` asks the client for its roots (`roots/list`) while the call
-//! is running and answers from the indexed project that contains them.
+//! When the client declared the `roots` capability, graph queries without
+//! `graph_root` can ask it for its current roots (`roots/list`). This applies
+//! when the server has no default project or the client has sent
+//! `notifications/roots/list_changed`.
 //!
 //! The roots are requested on every such call, never once per session and
 //! never cached: behind an MCP proxy one server process and one session serve
@@ -154,6 +154,72 @@ pub(crate) fn projects_for_roots(uris: &[String]) -> Vec<PathBuf> {
         }
     }
     projects
+}
+
+/// Resolves each root after an explicit workspace change. A root without an
+/// index is significant here: dropping it could silently route the request to
+/// a different project still in the client's workspace.
+pub(crate) fn workspace_projects_for_roots(
+    uris: &[String],
+) -> std::result::Result<Vec<PathBuf>, String> {
+    use crate::config::{discover_project, ProjectDiscovery};
+
+    let mut seen = HashSet::new();
+    let mut projects = Vec::new();
+    for uri in uris {
+        let root = root_uri_to_path(uri)
+            .filter(|root| root.is_absolute())
+            .ok_or_else(|| format!("Client root '{uri}' is not an absolute local path."))?;
+        let resolved = dunce::canonicalize(&root)
+            .map_err(|error| format!("Cannot access client root '{}': {error}.", root.display()))?;
+        if !resolved.is_dir() {
+            return Err(format!(
+                "Client root '{}' is not a directory.",
+                root.display()
+            ));
+        }
+        let discovery = match discover_project(&root) {
+            ProjectDiscovery::Initialized(project) => ProjectDiscovery::Initialized(project),
+            original if root == resolved => original,
+            original => match discover_project(&resolved) {
+                ProjectDiscovery::Uninitialized { git_root: None } => original,
+                other => other,
+            },
+        };
+        let project = match discovery {
+            ProjectDiscovery::Initialized(project) => project,
+            ProjectDiscovery::Incomplete(project) => {
+                return Err(format!(
+                    "TokenSave index is incomplete at '{}'. Run tokensave init there.",
+                    project.display()
+                ));
+            }
+            ProjectDiscovery::Uninitialized {
+                git_root: Some(project),
+            } => {
+                return Err(format!(
+                    "No TokenSave index for '{}'. Run tokensave init there.",
+                    project.display()
+                ));
+            }
+            ProjectDiscovery::Uninitialized { git_root: None } => {
+                return Err(format!(
+                    "Client root '{}' has no indexed project or enclosing Git repository.",
+                    root.display()
+                ));
+            }
+        };
+        let canonical = dunce::canonicalize(&project).map_err(|error| {
+            format!(
+                "Cannot access client project '{}': {error}.",
+                project.display()
+            )
+        })?;
+        if seen.insert(canonical) {
+            projects.push(project);
+        }
+    }
+    Ok(projects)
 }
 
 /// Finds the indexed ancestor of a local MCP root in its original path

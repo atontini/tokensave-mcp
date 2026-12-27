@@ -58,6 +58,14 @@ the client for `roots/list` while that call runs. The answer is never cached:
 behind an MCP proxy, one server serves many clients and only the per-call
 answer is known to belong to the caller.
 
+A client with the `roots` capability can send `notifications/roots/list_changed`
+when its workspace changes. Subsequent read-only graph calls without
+`graph_root` use the caller's current roots even if the server opened a
+project at startup. Unavailable, unindexed, empty, or ambiguous roots produce
+recovery guidance. The client can retry after initializing the intended
+project or call with an explicit `graph_root`. Clients that do not send
+the notification can pass `graph_root` directly when changing projects.
+
 When several registered projects match, the deepest project that contains the
 working directory wins, then the shallowest project under it. Unrelated
 matches are ambiguous and resolve to no default project.

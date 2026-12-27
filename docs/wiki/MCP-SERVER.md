@@ -10,7 +10,8 @@ in the CLI guide. This page covers how the server builds and serves them.
 | Method | Answer |
 |---|---|
 | `initialize` | Server info, capabilities and the session instructions (core toolset map, graph-selector rules, sibling projects, optional Caveman paragraph). |
-| `notifications/initialized`, `notifications/roots/list_changed` | Accepted, no answer. |
+| `notifications/initialized` | Accepted, no answer. |
+| `notifications/roots/list_changed` | Enables per-call workspace routing for read-only graph queries without an explicit selector. |
 | `tools/list` | The tools for the active toolset (see below). |
 | `tools/call` | Runs a tool. |
 | `resources/list`, `resources/read` | `tokensave://status`, `tokensave://files`, `tokensave://overview`, `tokensave://branches`, `tokensave://schema`. |

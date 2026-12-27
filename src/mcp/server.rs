@@ -512,6 +512,8 @@ pub struct McpServer {
     /// `initialize`. A server with no default project then asks for the
     /// roots on each call without `graph_root`.
     client_roots: AtomicBool,
+    /// The client reported a workspace change since this session initialized.
+    client_roots_changed: AtomicBool,
     /// Requests sent to the client (`roots/list`) and their answers.
     client_requests: Arc<super::roots::ClientRequests>,
     /// The tool areas that `tokensave_more` listed in this session (#576).
@@ -940,6 +942,7 @@ impl McpServer {
             }),
             pending_notifications: std::sync::Mutex::new(Vec::new()),
             client_roots: AtomicBool::new(false),
+            client_roots_changed: AtomicBool::new(false),
             client_requests: Arc::default(),
             revealed_areas: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             scope_prefix,
@@ -1284,23 +1287,32 @@ impl McpServer {
         )
     }
 
-    /// The project a call without `graph_root` answers from on a server with
-    /// no default project: the indexed project that contains the calling
-    /// client's roots, requested now because behind an MCP proxy each call
-    /// may come from a different client.
+    /// Finds the project for a call without `graph_root` when the server
+    /// has no default project or the client reported a workspace change.
+    /// Behind an MCP proxy each call may come from a different client.
     ///
     /// `Ok(None)` when the client cannot be asked (no `roots` capability, no
     /// answer in time, or an error), which leaves the call to the #606
     /// refusal. `Err` explains a refusal: the roots lie in no indexed project
     /// or in several.
-    async fn project_from_client_roots(&self) -> std::result::Result<Option<PathBuf>, String> {
+    async fn project_from_client_roots(
+        &self,
+        workspace_changed: bool,
+    ) -> std::result::Result<Option<PathBuf>, String> {
         if !self.client_roots.load(Ordering::Relaxed) {
             return Ok(None);
         }
         let Some(roots) = self.client_requests.roots().await else {
+            if workspace_changed {
+                return Err("The client did not report its current workspace roots. Pass graph_root with the project to query.".to_string());
+            }
             return Ok(None);
         };
-        let projects = super::roots::projects_for_roots(&roots);
+        let projects = if workspace_changed {
+            super::roots::workspace_projects_for_roots(&roots)?
+        } else {
+            super::roots::projects_for_roots(&roots)
+        };
         crate::debug_log::event(
             crate::debug_log::Level::Debug,
             "mcp",
@@ -1309,6 +1321,9 @@ impl McpServer {
         );
         match projects.as_slice() {
             [project] => Ok(Some(project.clone())),
+            [] if workspace_changed => Err(
+                "The client reported no current workspace roots. Pass graph_root with the project to query.".to_string(),
+            ),
             [] if roots.is_empty() => Err(format!(
                 "The client reported no roots (behind an MCP proxy this also happens when it \
                  cannot tell which client made the call). {}",
@@ -1637,7 +1652,7 @@ impl McpServer {
         } else if let Some(root) = self.served_root() {
             root.to_path_buf()
         } else {
-            match self.project_from_client_roots().await {
+            match self.project_from_client_roots(false).await {
                 Ok(Some(root)) => root,
                 Ok(None) => {
                     return JsonRpcResponse::error(
@@ -3250,6 +3265,7 @@ impl McpServer {
                     .and_then(|params| params.pointer("/capabilities/roots"))
                     .is_some_and(Value::is_object);
                 self.client_roots.store(client_roots, Ordering::Relaxed);
+                self.client_roots_changed.store(false, Ordering::Relaxed);
                 Some(Self::handle_initialize(
                     id,
                     request.params.as_ref(),
@@ -3260,7 +3276,13 @@ impl McpServer {
                     &self.disabled_areas(),
                 ))
             }
-            "initialized" | "notifications/initialized" | "notifications/roots/list_changed" => {
+            "notifications/roots/list_changed" => {
+                if self.client_roots.load(Ordering::Relaxed) {
+                    self.client_roots_changed.store(true, Ordering::Relaxed);
+                }
+                None
+            }
+            "initialized" | "notifications/initialized" => {
                 // Known notifications - no response required
                 None
             }
@@ -3943,21 +3965,28 @@ impl McpServer {
             None
         };
 
-        // A server with no default project answers a call without
-        // `graph_root` from the project that contains the calling client's
-        // roots, as if that call had named it. An explicit `graph_root`
-        // always wins, and a default project is never second-guessed.
+        // Explicit selectors win. After a workspace notification, a graph
+        // query needs the caller's current roots even when startup found a project.
         let mut roots_refusal = None;
         let named_graph = selection.is_some();
+        let workspace_changed = !named_graph
+            && self.graph_scoped_tools.contains(tool_name)
+            && self.is_read_only_tool(tool_name)
+            && self.client_roots_changed.load(Ordering::Relaxed);
         let selection = match selection {
-            None if self.cg.is_none() && self.graph_scoped_tools.contains(tool_name) => {
-                match self.project_from_client_roots().await {
+            None if workspace_changed
+                || (self.cg.is_none() && self.graph_scoped_tools.contains(tool_name)) =>
+            {
+                match self.project_from_client_roots(workspace_changed).await {
                     Ok(root) => root.map(|root| GraphSelection {
                         roots: vec![root],
                         branch: None,
                         scalar: true,
                     }),
                     Err(reason) => {
+                        if self.cg.is_some() {
+                            return JsonRpcResponse::error(id, ErrorCode::InvalidRequest, reason);
+                        }
                         roots_refusal = Some(reason);
                         None
                     }
@@ -4170,6 +4199,7 @@ impl McpServer {
             (timings_enabled && !handler_span.is_active()).then(std::time::Instant::now);
         let (dispatch_graph, scope_prefix) = match (selected.as_ref(), local_graph) {
             (Some(selected), _) => (&selected.cg, None),
+            (None, Some(cg)) if workspace_changed => (cg, None),
             (None, Some(cg)) => (cg, self.scope_prefix()),
             (None, None) => return self.no_default_project_error(id),
         };
@@ -4196,6 +4226,7 @@ impl McpServer {
         // A `graph_root` can name the served project or one that the client
         // works in, and neither selects another project's state.
         let record_grants = match selected.as_ref() {
+            _ if workspace_changed => false,
             Some(selected) if named_graph => {
                 let own = self.grant_projects(tool_name).await;
                 is_listed_project(&own, selected.cg.project_root())

@@ -400,3 +400,112 @@ async fn client_roots_authorize_and_select_the_target() {
     );
     assert!(!crate::config::get_tokensave_dir(&other).exists());
 }
+
+#[tokio::test]
+async fn workspace_root_notifications_route_one_live_session_across_checkouts() {
+    use crate::mcp::transport::{ChannelTransport, McpTransport};
+
+    async fn index(root: &Path) -> TokenSave {
+        let graph = TokenSave::init(root).await.expect("initialize fixture");
+        graph.index_all().await.expect("index fixture");
+        graph.db().checkpoint().await.expect("checkpoint fixture");
+        graph
+    }
+
+    fn set_marker(root: &Path, marker: &str) {
+        std::fs::write(
+            root.join("src/lib.rs"),
+            format!("pub fn workspace_route_{marker}() {{}}\n"),
+        )
+        .expect("write fixture marker");
+    }
+
+    let parent = tempfile::tempdir().expect("create fixture directory");
+    let startup = repository(parent.path(), "startup");
+    set_marker(&startup, "startup");
+    let server = McpServer::new(index(&startup).await, None).await;
+    let sibling = repository(parent.path(), "sibling");
+    set_marker(&sibling, "sibling");
+    drop(index(&sibling).await);
+    let nested = repository(&startup, "nested");
+    set_marker(&nested, "nested");
+
+    let (transport, to_server, mut from_server) = ChannelTransport::new();
+    let (reader, writer) = transport.split();
+    let running = Arc::clone(&server);
+    let loop_task =
+        tokio::spawn(async move { Box::pin(running.run_with_halves(reader, writer, None)).await });
+    let send = |message: Value| to_server.send(message.to_string()).expect("send");
+    send(json!({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {"roots": {"listChanged": true}},
+            "clientInfo": {"name": "workspace-test", "version": "0"}
+        }
+    }));
+    send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let within_startup = startup.join("src");
+    let within_nested = nested.join("src");
+    let cases = [
+        (None, None, "workspace_route_startup"),
+        (
+            Some(within_startup.as_path()),
+            None,
+            "workspace_route_startup",
+        ),
+        (Some(sibling.as_path()), None, "workspace_route_sibling"),
+        (Some(within_nested.as_path()), None, "Run tokensave init"),
+        (None, Some(startup.as_path()), "workspace_route_startup"),
+        (
+            Some(within_nested.as_path()),
+            None,
+            "workspace_route_nested",
+        ),
+        (Some(parent.path()), None, "index"),
+    ];
+    for (step, (root, explicit, expected)) in cases.into_iter().enumerate() {
+        if step == 1 {
+            send(json!({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}));
+        }
+        if step == 5 {
+            assert!(!crate::config::get_tokensave_dir(&nested).exists());
+            drop(index(&nested).await);
+        }
+        let id = step + 1;
+        send(json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "tokensave_search", "arguments": {
+                "graph_root": explicit, "query": "workspace_route", "format": "json"
+            }}
+        }));
+        let response = loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(30), from_server.recv())
+                .await
+                .expect("server replied in time")
+                .expect("server output");
+            let message: Value = serde_json::from_str(line.trim()).expect("JSON-RPC response");
+            if message["method"] == "roots/list" {
+                let root = root.expect("explicit or startup selection should not ask for roots");
+                send(json!({
+                    "jsonrpc": "2.0", "id": message["id"], "result": {"roots": [{"uri": root}]}
+                }));
+            } else if message["id"] == id {
+                break message;
+            }
+        };
+        let success = expected.starts_with("workspace_route_");
+        assert_eq!(
+            response["error"].is_null(),
+            success,
+            "step {step}: {response}"
+        );
+        let rendered = response.to_string();
+        assert!(rendered.contains(expected), "step {step}: {response}");
+        if expected != "workspace_route_startup" {
+            assert!(!rendered.contains("workspace_route_startup"), "{response}");
+        }
+    }
+    drop(to_server);
+    loop_task.await.expect("serve task").expect("serve loop");
+}
