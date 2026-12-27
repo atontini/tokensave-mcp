@@ -570,13 +570,22 @@ pub async fn handle_tool_call_with_session(
         cg,
         tool_name,
         args,
-        server_stats,
+        StatusContext {
+            server_stats,
+            registry: None,
+        },
         scope_prefix,
         selected_graph,
         !selected_graph,
         session,
     )
     .await
+}
+
+#[derive(Default)]
+pub(crate) struct StatusContext<'a> {
+    pub(crate) server_stats: Option<Value>,
+    pub(crate) registry: Option<&'a crate::global_db::GlobalDb>,
 }
 
 /// Dispatches a tool call. `record_grants` is whether a search may record a
@@ -587,7 +596,7 @@ pub(crate) async fn dispatch_tool_call(
     cg: &TokenSave,
     tool_name: &str,
     mut args: Value,
-    server_stats: Option<Value>,
+    status_context: StatusContext<'_>,
     scope_prefix: Option<&str>,
     selected_graph: bool,
     record_grants: bool,
@@ -618,7 +627,7 @@ pub(crate) async fn dispatch_tool_call(
         "tokensave_impact" => graph::handle_impact(cg, args, scope_prefix).await,
         "tokensave_node" => graph::handle_node(cg, args).await,
         "tokensave_status" => {
-            info::handle_status(cg, server_stats, scope_prefix, selected_graph).await
+            info::handle_status(cg, status_context, scope_prefix, selected_graph).await
         }
         crate::dotnet::constants::TOOL => {
             crate::dotnet::validate_language(args["language"].as_str())?;

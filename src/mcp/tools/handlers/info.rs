@@ -21,13 +21,14 @@ use super::symbol_target::{
     KindRanking, Target,
 };
 use super::{
-    effective_path, file_arg, sibling_projects, truncate_response, unique_file_paths, SIBLING_HINT,
+    effective_path, file_arg, sibling_projects, truncate_response, unique_file_paths,
+    StatusContext, SIBLING_HINT,
 };
 
 /// Handles `tokensave_status` tool calls.
 pub(super) async fn handle_status(
     cg: &TokenSave,
-    server_stats: Option<Value>,
+    status_context: StatusContext<'_>,
     scope_prefix: Option<&str>,
     selected_graph: bool,
 ) -> Result<ToolResult> {
@@ -38,7 +39,7 @@ pub(super) async fn handle_status(
     if let Some(routes) = cg.db().rails_route_status().await? {
         output["rails_routes"] = routes;
     }
-    if let Some(mut ss) = server_stats {
+    if let Some(mut ss) = status_context.server_stats {
         // An incomplete index is a property of the graph, not of the server,
         // so its fields go to the top level where agents look first (#1337).
         if let Some(gap) = ss
@@ -143,7 +144,10 @@ pub(super) async fn handle_status(
     // so a session working across two checkouts concludes the symbol does not
     // exist rather than querying the other graph (#375). Surfaced here as well
     // as at initialize, because a sibling may have been indexed mid-session.
-    let siblings = sibling_projects(cg.project_root()).await;
+    let siblings = match status_context.registry {
+        Some(registry) => registry.sibling_projects(cg.project_root()).await,
+        None => sibling_projects(cg.project_root()).await,
+    };
     if !siblings.is_empty() {
         output["sibling_projects"] = json!(siblings);
         output["sibling_projects_hint"] = json!(SIBLING_HINT);
@@ -2569,6 +2573,51 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("init project: {e}"));
         (dir, cg)
+    }
+
+    #[tokio::test]
+    async fn status_reads_live_siblings_from_the_shared_registry() {
+        use crate::global_db::{normalize_project_key, GlobalDb};
+        use crate::mcp::tools::handlers::StatusContext;
+
+        let dir = tempfile::tempdir().expect("project workspace");
+        let project = dir.path().join("project");
+        let sibling = dir.path().join("sibling");
+        std::fs::create_dir(&project).expect("project directory");
+        std::fs::create_dir(&sibling).expect("sibling directory");
+        let graph = TokenSave::init(&project).await.expect("initialize project");
+        let registry_path = dir.path().join("registry.db");
+        let registry = GlobalDb::open_at(&registry_path)
+            .await
+            .expect("open registry");
+
+        async fn status(graph: &TokenSave, registry: &GlobalDb) -> Value {
+            let result = super::handle_status(
+                graph,
+                StatusContext {
+                    server_stats: None,
+                    registry: Some(registry),
+                },
+                None,
+                true,
+            )
+            .await
+            .expect("status");
+            serde_json::from_str(text_body(&result.value)).expect("decode status")
+        }
+
+        assert!(status(&graph, &registry)
+            .await
+            .get("sibling_projects")
+            .is_none());
+        let writer = GlobalDb::open_at(&registry_path)
+            .await
+            .expect("second connection");
+        writer.upsert(&sibling, 0).await;
+        assert_eq!(
+            status(&graph, &registry).await["sibling_projects"],
+            json!([normalize_project_key(&sibling)]),
+        );
     }
 
     #[tokio::test]

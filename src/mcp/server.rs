@@ -32,7 +32,7 @@ use super::tools::{
     get_listed_tool_definitions, get_tool_definitions, is_always_load, is_disabled_tool,
     is_graph_scoped_tool, is_hidden_tool, is_read_only_tool, is_selectorless_local_graph_tool,
     is_tool_area, request_overhead_tokens, schema_overhead_tokens, settle_session_debt, tool_area,
-    without_disabled_references, SessionState, CORE_TOOLS, MORE_TOOL, TOOL_AREAS,
+    without_disabled_references, SessionState, StatusContext, CORE_TOOLS, MORE_TOOL, TOOL_AREAS,
 };
 use super::transport::{ErrorCode, JsonRpcRequest, JsonRpcResponse};
 
@@ -1144,7 +1144,7 @@ impl McpServer {
                 &selected.cg,
                 tool_name,
                 root_args,
-                None,
+                StatusContext::default(),
                 None,
                 true,
                 is_listed_project(&own_projects, selected.cg.project_root()),
@@ -4206,7 +4206,10 @@ impl McpServer {
             dispatch_graph,
             tool_name,
             arguments,
-            server_stats,
+            StatusContext {
+                server_stats,
+                registry: self.global_db.as_deref(),
+            },
             scope_prefix,
             selected.is_some(),
             record_grants,
