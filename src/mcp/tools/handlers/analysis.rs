@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use crate::errors::{Result, TokenSaveError};
 use crate::tokensave::TokenSave;
+use crate::types::Node;
 use crate::types::NodeKind;
 
 use super::super::ToolResult;
@@ -648,6 +649,24 @@ pub(super) async fn handle_imports(cg: &TokenSave, args: Value) -> Result<ToolRe
     })
 }
 
+// Keep IN queries below the SQLite host-parameter limit even for large cycles.
+const NODE_LOOKUP_BATCH_SIZE: usize = 500;
+
+async fn load_nodes_by_id<'a>(
+    cg: &TokenSave,
+    ids: impl Iterator<Item = &'a String>,
+) -> Result<HashMap<String, Node>> {
+    let unique_ids: HashSet<_> = ids.collect();
+    let ids: Vec<_> = unique_ids.into_iter().cloned().collect();
+    let mut nodes = HashMap::new();
+    for batch in ids.chunks(NODE_LOOKUP_BATCH_SIZE) {
+        for node in cg.db().get_nodes_by_ids(batch).await? {
+            nodes.insert(node.id.clone(), node);
+        }
+    }
+    Ok(nodes)
+}
+
 /// Handles `tokensave_hotspots` tool calls.
 pub(super) async fn handle_hotspots(
     cg: &TokenSave,
@@ -666,11 +685,11 @@ pub(super) async fn handle_hotspots(
     // the same rows they always did, so the result set is unchanged.
     let sorted: Vec<(String, u32, u32)> = cg.db().get_top_degree_nodes(limit).await?;
 
-    // Resolve node details
+    let nodes = load_nodes_by_id(cg, sorted.iter().map(|(id, _, _)| id)).await?;
     let mut items: Vec<Value> = Vec::new();
     let mut touched: Vec<String> = Vec::new();
     for (node_id, incoming, outgoing) in &sorted {
-        if let Some(node) = cg.get_node(node_id).await? {
+        if let Some(node) = nodes.get(node_id) {
             touched.push(node.file_path.clone());
             items.push(json!({
                 "id": node.id,
@@ -1221,16 +1240,19 @@ pub(super) async fn handle_recursion(
 
     let call_edges = cg.get_call_edges_with_lines(path_prefix).await?;
 
+    let self_call_ids = call_edges
+        .iter()
+        .filter_map(|(src, tgt, _)| (src == tgt).then_some(src));
+    let mut nodes = load_nodes_by_id(cg, self_call_ids).await?;
     let mut adj: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut node_cache: HashMap<String, Option<crate::types::Node>> = HashMap::new();
     let mut lines_cache: HashMap<String, Option<Vec<String>>> = HashMap::new();
 
     for (src, tgt, line) in &call_edges {
         if src == tgt {
-            let Some(node) = cached_node(cg, &mut node_cache, src).await? else {
+            let Some(node) = nodes.get(src) else {
                 continue;
             };
-            if !is_direct_self_call(cg, &mut lines_cache, &node, *line) {
+            if !is_direct_self_call(cg, &mut lines_cache, node, *line) {
                 continue;
             }
         }
@@ -1260,13 +1282,20 @@ pub(super) async fn handle_recursion(
     cycles.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     cycles.truncate(limit);
 
-    // Resolve node details for each cycle
+    // Self-call validation may already have loaded some of the output nodes.
+    let remaining_ids = cycles
+        .iter()
+        .flatten()
+        .filter(|id| !nodes.contains_key(*id));
+    let remaining_nodes = load_nodes_by_id(cg, remaining_ids).await?;
+    nodes.extend(remaining_nodes);
+
     let mut cycle_items: Vec<Value> = Vec::new();
     let mut touched: Vec<String> = Vec::new();
     for cycle in &cycles {
         let mut chain: Vec<Value> = Vec::new();
         for node_id in cycle {
-            if let Some(node) = cg.get_node(node_id).await? {
+            if let Some(node) = nodes.get(node_id) {
                 touched.push(node.file_path.clone());
                 chain.push(json!({
                     "id": node.id,
@@ -1299,19 +1328,6 @@ pub(super) async fn handle_recursion(
         }),
         touched_files,
     })
-}
-
-async fn cached_node(
-    cg: &TokenSave,
-    cache: &mut HashMap<String, Option<crate::types::Node>>,
-    id: &str,
-) -> Result<Option<crate::types::Node>> {
-    if let Some(node) = cache.get(id) {
-        return Ok(node.clone());
-    }
-    let node = cg.get_node(id).await?;
-    cache.insert(id.to_string(), node.clone());
-    Ok(node)
 }
 
 fn cached_lines<'a>(
