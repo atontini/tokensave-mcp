@@ -307,7 +307,8 @@ fn truncate_response_to(s: &str, limit: usize) -> String {
 /// format of `original`, and cuts it again when the new ids made it too large.
 pub(crate) fn rerender_json(original: &str, payload: Value) -> String {
     let limit = response_limit();
-    // A cut answer is compact and has no line break; others are indented.
+    // Traversal answers and cut answers are compact and have no line break;
+    // others are indented.
     if original.contains('\n') {
         let formatted = serde_json::to_string_pretty(&payload).unwrap_or_default();
         if formatted.len() <= limit {
@@ -319,7 +320,7 @@ pub(crate) fn rerender_json(original: &str, payload: Value) -> String {
         .into_iter()
         .find(|key| first_match.get(key).is_some_and(Value::is_array));
     if let Some(key) = rows {
-        return symbol_target::refit_match_response(payload, key, limit);
+        return symbol_target::bounded_match_response(payload, key, limit);
     }
     let compact = payload.to_string();
     truncation::truncate_json_to(&compact, limit).unwrap_or(compact)
