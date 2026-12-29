@@ -592,22 +592,14 @@ pub(super) fn capped_list(key: &str, mut items: Vec<Value>, limit: usize) -> Map
 /// Fits the JSON answer of a traversal tool into `limit` bytes.
 ///
 /// `key` names the list of rows in each entry of `matches`, or at the top
-/// level for an explicit `node_id`. Without indentation the answer may fit
-/// and is complete. Otherwise every match keeps the same number of leading
-/// rows, as many as fit. When not even one row per match fits, the
-/// `unanswered` headings yield space to the matches and the other lists of a
-/// match and its rows are capped too. Only then are whole matches left out:
-/// a match without its rows would look like a symbol without results (#92).
-pub(super) fn bounded_match_response(output: Value, key: &str, limit: usize) -> String {
-    let formatted = serde_json::to_string_pretty(&output).unwrap_or_default();
-    if formatted.len() <= limit {
-        return formatted;
-    }
-    refit_match_response(output, key, limit)
-}
-
-/// [`bounded_match_response`] for an answer that is too large with indentation.
-pub(super) fn refit_match_response(mut output: Value, key: &str, limit: usize) -> String {
+/// level for an explicit `node_id`. The answer is not indented: agents read
+/// it, and the white space costs context. An answer that fits is complete.
+/// Otherwise every match keeps the same number of leading rows, as many as
+/// fit. When not even one row per match fits, the `unanswered` headings yield
+/// space to the matches and the other lists of a match and its rows are capped
+/// too. Only then are whole matches left out: a match without its rows would
+/// look like a symbol without results (#92).
+pub(super) fn bounded_match_response(mut output: Value, key: &str, limit: usize) -> String {
     let compact = output.to_string();
     if compact.len() <= limit {
         return compact;
@@ -892,6 +884,7 @@ fn shorten_unanswered(output: &mut Value, limit: usize) {
 #[cfg(test)]
 mod tests {
     use super::{bounded_match_response, capped_list, RESULT_LIMIT_DEFAULT};
+    use crate::mcp::tools::handlers::rerender_json;
     use serde_json::{json, Value};
 
     #[test]
@@ -1045,7 +1038,7 @@ mod tests {
 
     /// Leaving out one row would make room for the hint and nothing else.
     #[test]
-    fn answer_that_fits_without_indentation_is_complete() {
+    fn answer_within_the_limit_is_compact_and_complete() {
         let output = callers_output(1, 40, 1);
         let compact = output.to_string();
         for limit in [compact.len(), compact.len() + 1, compact.len() + 100] {
@@ -1053,6 +1046,16 @@ mod tests {
             assert_eq!(rendered, compact);
         }
         check_answer(&bounded(&output, compact.len() - 1), &output);
+    }
+
+    #[test]
+    fn rewritten_compact_answer_stays_compact() {
+        let original = json!([{"node_id": "function:1"}]).to_string();
+        let qualified = json!([{"node_id": "graph@function:1"}]);
+        assert_eq!(
+            rerender_json(&original, qualified.clone()),
+            qualified.to_string()
+        );
     }
 
     #[test]
@@ -1126,13 +1129,5 @@ mod tests {
         let (callers, references) = shown(&parsed, &output);
         assert!(callers > 0 && callers < 50);
         assert_eq!(references, callers * 10);
-    }
-
-    #[test]
-    fn answer_at_the_exact_limit_is_unchanged() {
-        let output = callers_output(3, 5, 5);
-        let formatted = serde_json::to_string_pretty(&output).unwrap_or_default();
-        let limit = formatted.len();
-        assert_eq!(bounded_match_response(output, "callers", limit), formatted);
     }
 }
