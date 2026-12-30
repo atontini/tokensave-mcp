@@ -78,6 +78,7 @@ impl std::error::Error for DeleteProjectsError {
 pub struct GlobalDb {
     conn: Connection,
     _db: LibsqlDatabase,
+    database_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -252,6 +253,12 @@ impl GlobalDb {
     /// Opens (or creates) the global database at an explicit path. Returns
     /// `None` if the directory cannot be created or the DB fails to open.
     pub async fn open_at(db_path: &std::path::Path) -> Option<Self> {
+        let database_path = if db_path == Path::new(":memory:") {
+            None
+        } else {
+            Some(std::path::absolute(db_path).ok()?)
+        };
+        let db_path = database_path.as_deref().unwrap_or(db_path);
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).ok()?;
         }
@@ -347,7 +354,11 @@ impl GlobalDb {
         }
         Self::migrate_project_paths(&conn).await;
 
-        Some(Self { conn, _db: db })
+        Some(Self {
+            conn,
+            _db: db,
+            database_path,
+        })
     }
 
     /// Opens (or creates) the global database. Returns `None` if the home
@@ -355,6 +366,12 @@ impl GlobalDb {
     pub async fn open() -> Option<Self> {
         let db_path = global_db_path()?;
         Self::open_at(&db_path).await
+    }
+
+    /// Absolute path of this file-backed database, or `None` for an in-memory database.
+    #[must_use]
+    pub fn database_path(&self) -> Option<&Path> {
+        self.database_path.as_deref()
     }
 
     async fn turns_columns(
@@ -1242,6 +1259,14 @@ impl GlobalDb {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn database_path_identifies_the_opened_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("custom-global.db");
+        let db = GlobalDb::open_at(&db_path).await.unwrap();
+        assert_eq!(db.database_path(), Some(db_path.as_path()));
+    }
 
     #[tokio::test]
     async fn grouped_cost_respects_inclusive_timestamp_bounds() {
