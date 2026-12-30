@@ -19,6 +19,13 @@ Push branches to the contributor's fork, never to a branch in a
 `tokensave-dev` repository, and write commit messages and pull request titles
 as [Conventional Commits](https://www.conventionalcommits.org/).
 
+## Organization-wide pull request reviews
+
+When asked to review pull requests across `tokensave-dev`, enumerate open
+pull requests in every repository in the organization and apply any filters
+the requester specified. Submit reviews through GitHub's built-in pull
+request review feature.
+
 ## Task-specific guidance
 
 Before planning or editing, read the files that match the task. For work
