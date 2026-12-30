@@ -1064,7 +1064,7 @@ fn def_status() -> ToolDefinition {
     def(
         "tokensave_status",
         "Graph Status",
-        "Check index freshness, graph statistics, and the last saved integrity check when available.",
+        "Check index freshness, graph statistics and last integrity check.",
         json!({
             "type": "object",
             "properties": {}

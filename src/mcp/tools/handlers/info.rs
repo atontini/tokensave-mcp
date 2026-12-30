@@ -172,9 +172,15 @@ async fn last_integrity_check(database: PathBuf) -> Option<crate::db_integrity::
             return None;
         }
         let mut report = crate::db_integrity::status(&database).ok()?;
+        // Every string comes from a file on disk, so none has a trusted length.
+        // Together the limits keep the report to about a third of a response,
+        // so it cannot push the rest of the status out.
+        report
+            .outcome
+            .truncate(report.outcome.floor_char_boundary(64));
         report.diagnostics.truncate(20);
         for diagnostic in &mut report.diagnostics {
-            diagnostic.truncate(diagnostic.floor_char_boundary(1024));
+            diagnostic.truncate(diagnostic.floor_char_boundary(256));
         }
         Some(report)
     })
@@ -2597,6 +2603,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::expect_used)]
     async fn status_reports_last_integrity_outcome_without_rewriting_history() {
         let (_dir, cg) = make_read_fixture().await;
         let status = async || {
@@ -2618,6 +2625,22 @@ mod tests {
             std::fs::read_to_string(&report_path).expect("saved report"),
             body
         );
+
+        // A two-byte character straddles each limit, so a cut at the raw byte
+        // offset would panic.
+        let oversized = json!({
+            "started_at": 10,
+            "finished_at": 11,
+            "outcome": format!("x{}", "é".repeat(5000)),
+            "full": false,
+            "diagnostics": vec![format!("x{}", "é".repeat(5000)); 50],
+        });
+        std::fs::write(&report_path, oversized.to_string()).expect("save oversized check");
+        let output = status().await;
+        let report = &output["last_integrity_check"];
+        assert_eq!(report["outcome"].as_str().map(str::len), Some(63));
+        assert_eq!(report["diagnostics"].as_array().map(Vec::len), Some(20));
+        assert_eq!(report["diagnostics"][0].as_str().map(str::len), Some(255));
     }
 
     #[tokio::test]
