@@ -2576,6 +2576,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::expect_used)]
     async fn status_reads_live_siblings_from_the_shared_registry() {
         use crate::global_db::{normalize_project_key, GlobalDb};
         use crate::mcp::tools::handlers::StatusContext;
