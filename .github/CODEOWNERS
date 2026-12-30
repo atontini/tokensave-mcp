@@ -1,0 +1,12 @@
+# Review code and configuration. GitHub uses the last matching line.
+* @atontini @aovestdipaperino
+
+# Markdown documentation can merge without a code-owner approval.
+*.md
+
+# Keep repository configuration and agent policy under review.
+.github/ @atontini @aovestdipaperino
+AGENTS.md @atontini @aovestdipaperino
+CLAUDE.md @atontini @aovestdipaperino
+GEMINI.md @atontini @aovestdipaperino
+agent-policy.md @atontini @aovestdipaperino
