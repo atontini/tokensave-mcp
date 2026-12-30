@@ -1422,9 +1422,9 @@ pub(super) async fn handle_callers(
         symbol_target::resolve_target(cg, &args, scope_prefix, KindRanking::Definition).await?;
     let (output, touched_files) = match target {
         Target::NodeId(node_id) => {
-            let _target = require_existing_node(cg, &node_id, session).await?;
+            let target = require_existing_node(cg, &node_id, session).await?;
             let callers = caller_items(cg, &[node_id], max_depth, resolve_dispatch, limit).await?;
-            single_node_callers(callers, limit)
+            single_node_callers(callers, limit, variant_uses_note(&[target]))
         }
         Target::Symbol(matches) => {
             let mut bodies = Vec::with_capacity(matches.answered.len());
@@ -1436,6 +1436,7 @@ pub(super) async fn handle_callers(
                 let reference_count = callers.reference_count;
                 let mut body = symbol_target::capped_list("callers", callers.items, limit);
                 insert_reference_summary(&mut body, reference_total, reference_count);
+                insert_note(&mut body, variant_uses_note(&group.nodes));
                 push_item_files(body.get("callers"), &mut files);
                 bodies.push(body);
             }
@@ -1586,12 +1587,37 @@ fn insert_reference_summary(body: &mut Map<String, Value>, total: usize, count: 
     body.insert("references_truncated".to_string(), json!(count < total));
 }
 
-fn single_node_callers(callers: CallerItems, limit: usize) -> (Value, Vec<String>) {
-    if callers.reference_count < callers.reference_total {
+/// Says which uses of a Rust enum variant the graph does not record, so an
+/// empty or short answer is not read as "nothing uses it".
+const VARIANT_USES_NOTE: &str = "Match patterns, struct-like constructions and unit values of \
+    a Rust enum variant are not tracked, so uses can be missing here. Search the text for the \
+    variant name to find them.";
+
+/// [`VARIANT_USES_NOTE`] when `nodes` holds a Rust enum variant.
+fn variant_uses_note(nodes: &[Node]) -> Option<&'static str> {
+    nodes
+        .iter()
+        .any(|n| n.kind == NodeKind::EnumVariant && n.file_path.ends_with(".rs"))
+        .then_some(VARIANT_USES_NOTE)
+}
+
+fn insert_note(body: &mut Map<String, Value>, note: Option<&str>) {
+    if let Some(note) = note {
+        body.insert("note".to_string(), json!(note));
+    }
+}
+
+fn single_node_callers(
+    callers: CallerItems,
+    limit: usize,
+    note: Option<&str>,
+) -> (Value, Vec<String>) {
+    if note.is_some() || callers.reference_count < callers.reference_total {
         let reference_total = callers.reference_total;
         let reference_count = callers.reference_count;
         let mut body = symbol_target::capped_list("callers", callers.items, limit);
         insert_reference_summary(&mut body, reference_total, reference_count);
+        insert_note(&mut body, note);
         let output = Value::Object(body);
         let mut files = Vec::new();
         push_item_files(output.get("callers"), &mut files);
@@ -2628,14 +2654,17 @@ pub(super) async fn handle_impact(
     let mut files = Vec::new();
     let output = match target {
         Target::NodeId(node_id) => {
-            let body = impact_body(cg, &[node_id], max_depth, limit).await?;
+            let target = cg.get_node(&node_id).await?;
+            let mut body = impact_body(cg, &[node_id], max_depth, limit).await?;
+            insert_note(&mut body, variant_uses_note(target.as_slice()));
             push_item_files(body.get("nodes"), &mut files);
             Value::Object(body)
         }
         Target::Symbol(matches) => {
             let mut bodies = Vec::with_capacity(matches.answered.len());
             for group in &matches.answered {
-                let body = impact_body(cg, &group.ids(), max_depth, limit).await?;
+                let mut body = impact_body(cg, &group.ids(), max_depth, limit).await?;
+                insert_note(&mut body, variant_uses_note(&group.nodes));
                 push_item_files(body.get("nodes"), &mut files);
                 bodies.push(body);
             }
