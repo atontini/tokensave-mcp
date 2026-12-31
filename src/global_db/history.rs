@@ -217,8 +217,11 @@ impl GlobalDb {
             .map(|(provider, (usage, reads, input))| ProviderUsage {
                 provider,
                 usage,
-                cache_read_input_percent: (input > 0)
-                    .then(|| (reads as f64 / input as f64) * 100.0),
+                cache_read_input_percent: if input > 0 {
+                    Some((reads as f64 / input as f64) * 100.0)
+                } else {
+                    None
+                },
             })
             .collect();
 
