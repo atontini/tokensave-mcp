@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use libsql::{params, Builder, Connection, Database as LibsqlDatabase};
 
 mod history;
+mod tool_calls;
 mod turns;
 pub use history::{ModelUsage, ProviderUsage, UsageBucket, UsageHistory, UsageRange, UsageTotals};
+pub use tool_calls::ClaudeCursor;
 
 /// Total savings + call count for a project (or all projects when `project` is None).
 #[derive(Debug, Clone, serde::Serialize)]
@@ -308,6 +310,7 @@ impl GlobalDb {
                 agent TEXT NOT NULL DEFAULT 'claude',
                 credits INTEGER,
                 tool_result_tokens INTEGER NOT NULL DEFAULT 0,
+                tracked_tool_result_tokens INTEGER NOT NULL DEFAULT 0,
                 usage_revision INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_turns_timestamp ON turns(timestamp);
@@ -316,7 +319,8 @@ impl GlobalDb {
             CREATE TABLE IF NOT EXISTS parse_offsets (
                 file_path TEXT PRIMARY KEY,
                 byte_offset INTEGER NOT NULL,
-                mtime INTEGER NOT NULL
+                mtime INTEGER NOT NULL,
+                claude_calls_tracked INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS savings_ledger (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -343,6 +347,10 @@ impl GlobalDb {
 
         if let Err(error) = Self::migrate_turns_columns(&conn).await {
             eprintln!("[tokensave] global accounting schema migration failed: {error}");
+            return None;
+        }
+        if let Err(error) = tool_calls::install(&conn).await {
+            eprintln!("[tokensave] tool call migration failed: {error}");
             return None;
         }
         Self::migrate_project_paths(&conn).await;
@@ -382,6 +390,10 @@ impl GlobalDb {
                 "ALTER TABLE turns ADD COLUMN tool_result_tokens INTEGER NOT NULL DEFAULT 0",
             ),
             (
+                "tracked_tool_result_tokens",
+                "ALTER TABLE turns ADD COLUMN tracked_tool_result_tokens INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
                 "usage_revision",
                 "ALTER TABLE turns ADD COLUMN usage_revision INTEGER NOT NULL DEFAULT 0",
             ),
@@ -395,7 +407,7 @@ impl GlobalDb {
             }
         }
         conn.prepare(
-            "SELECT agent, credits, tool_result_tokens, usage_revision FROM turns LIMIT 0",
+            "SELECT agent, credits, tool_result_tokens, tracked_tool_result_tokens, usage_revision FROM turns LIMIT 0",
         )
         .await?;
         Ok(())
@@ -770,13 +782,19 @@ impl GlobalDb {
 
     /// Insert a parsed turn. Returns `true` if inserted, `false` if duplicate.
     pub async fn insert_turn(&self, turn: &crate::types::CostTurn) -> bool {
-        self.conn
+        self.try_insert_turn(turn).await.unwrap_or(false)
+    }
+
+    async fn try_insert_turn(&self, turn: &crate::types::CostTurn) -> crate::errors::Result<bool> {
+        let changed = self
+            .conn
             .execute(
-                "INSERT OR IGNORE INTO turns
+                "INSERT INTO turns
                  (message_id, project_hash, session_id, model, timestamp,
                   input_tokens, output_tokens, cache_write_tokens, cache_read_tokens,
                   cost_usd, category, tool_names, agent, credits)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(message_id) DO NOTHING",
                 params![
                     turn.message_id.clone(),
                     turn.project_hash.clone(),
@@ -794,8 +812,8 @@ impl GlobalDb {
                     turn.credits.map(|c| c as i64),
                 ],
             )
-            .await
-            .is_ok_and(|n| n > 0)
+            .await?;
+        Ok(changed > 0)
     }
 
     /// Adds `tokens` to a turn's recorded tool-result size.

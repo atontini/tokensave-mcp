@@ -9,7 +9,8 @@ machine.
 | `projects` | One row per indexed project: its database path and cumulative tokens saved. |
 | `savings_ledger` | One row per recorded tool call, for totals, daily history and per-tool breakdowns. |
 | `turns` | Agent turns imported by the CLI's session accounting: model, token counts, cost in USD, category and tools used. |
-| `parse_offsets` | How far each agent transcript has been read. |
+| `parse_offsets` | Last complete byte offset, file modification time and whether Claude calls have been registered through this offset. |
+| `claude_tool_calls` | One row per Claude tool-use ID scoped to a project and session. Stores a digest, the issuing message ID and the credited result size. |
 | `meta` | Database metadata. |
 
 ## Uses
@@ -35,6 +36,15 @@ machine.
   creating or migrating the database, and reports a failed read. Prefer it to
   `nav_turns_since`, which returns an empty list, when that must not look like
   no recorded turns.
+- **Claude transcript replay.** Use `claude_cursor` to check the offset and
+  timestamp. When a legacy transcript changes, read its prefix once to
+  register earlier calls. Pass assistant records to `record_claude_turn`
+  and results to `record_claude_tool_result`. A trigger credits the turn
+  in the same statement that marks the result processed. Existing aggregate
+  sizes remain a lower bound while rebuilding from distinct calls. After a
+  successful scan, save the last complete position with `set_claude_cursor`.
+  A failed scan can retry from the previous cursor. If an older client changes
+  the offset or timestamp, the next scan must backfill the prefix again.
 
 Project keys go through `normalize_project_key`, so every spelling of one
 directory shares a row: relative forms and trailing separators are resolved,
