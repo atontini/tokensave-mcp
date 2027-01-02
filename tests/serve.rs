@@ -774,3 +774,101 @@ fn a_standalone_host_initializes_and_queries_without_the_cli() {
         "the new project is registered"
     );
 }
+
+/// #78: keep stdin open and idle during each Git query. Sending the next
+/// request or EOF early can unblock an inherited Windows pipe and mask a hang.
+#[test]
+fn live_init_keeps_default_git_exclusion() {
+    live_init(false);
+    live_init(true);
+}
+
+fn live_init(already_ignored: bool) {
+    use std::io::{BufRead, BufReader};
+    let workspace = tempfile::tempdir().expect("workspace");
+    let repo = dunce::canonicalize(workspace.path())
+        .expect("workspace path")
+        .join("new repo");
+    std::fs::create_dir(&repo).expect("repo");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(
+        repo.join("lib.rs"),
+        format!("pub fn {FIXTURE_SYMBOL}() {{}}\n"),
+    )
+    .expect("source");
+    if already_ignored {
+        std::fs::write(repo.join(".gitignore"), ".tokensave/\n").expect("ignore file");
+    }
+    let outside = tempfile::tempdir().expect("outside");
+    git(outside.path(), &["init", "-q", "-b", "main"]);
+    let home = tempfile::tempdir().expect("home");
+    let mut child = server(workspace.path(), home.path())
+        .env(CHILD_LIFECYCLE_ROOT_ENV, workspace.path())
+        .env("GIT_CONFIG_GLOBAL", home.path().join("no-global-config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .spawn()
+        .expect("spawn server");
+    let stderr = drain(child.stderr.take().expect("stderr"));
+    let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in stdout.lines().map_while(Result::ok) {
+            if let Some(message) = line
+                .find('{')
+                .and_then(|i| serde_json::from_str::<Value>(&line[i..]).ok())
+            {
+                if message["id"].is_number() && tx.send(message).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut request = |id: u64, input: String| {
+        let start = Instant::now();
+        stdin.write_all(input.as_bytes()).expect("write request");
+        let reply = rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|error| {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("live request {id} failed with stdin open: {error}");
+            });
+        eprintln!("live request {id} completed in {:?}", start.elapsed());
+        assert_eq!(reply["id"], id, "{reply}");
+        reply["result"].clone()
+    };
+    request(0, session(&[], &[]));
+    let mut call = |id: u64, name: &str, arguments: Value| {
+        let input = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        request(id, format!("{input}\n"))
+    };
+    let denied = call(1, "tokensave_init", json!({"path":outside.path()}));
+    let init = call(2, "tokensave_init", json!({"path":repo}));
+    let search = call(
+        3,
+        "tokensave_search",
+        json!({"query":FIXTURE_SYMBOL,"graph_root":repo}),
+    );
+    drop(stdin);
+    let status = wait_with_timeout(&mut child);
+    reader.join().expect("stdout reader");
+    assert!(status.success(), "{:?}", stderr.join());
+    assert_eq!(
+        denied["structuredContent"]["error"]["code"], "UNAUTHORIZED_TARGET",
+        "{denied}"
+    );
+    let expected = if already_ignored {
+        "already_excluded"
+    } else {
+        "added"
+    };
+    assert_eq!(init["structuredContent"]["git_exclude"], expected, "{init}");
+    assert_eq!(init["structuredContent"]["status"], "initialized", "{init}");
+    git(&repo, &["check-ignore", "-q", ".tokensave/tokensave.db"]);
+    assert_ne!(search["isError"], true, "{search}");
+    assert!(
+        search.to_string().contains("lib.rs") && search.to_string().contains(FIXTURE_SYMBOL),
+        "{search}"
+    );
+}
