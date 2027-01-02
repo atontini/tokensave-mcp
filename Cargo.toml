@@ -60,3 +60,7 @@ debug = "line-tables-only"
 [profile.test]
 debug = "line-tables-only"
 incremental = false
+
+[patch.crates-io]
+# Temporary for integration testing of tokensave-dev/tokensave-cli#1551.
+tokensave-core = { git = "https://github.com/atontini/tokensave-core.git", rev = "afcc879a743e0343fbb027574ccba94b6fdeff59" }

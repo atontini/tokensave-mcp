@@ -1587,17 +1587,23 @@ fn insert_reference_summary(body: &mut Map<String, Value>, total: usize, count: 
     body.insert("references_truncated".to_string(), json!(count < total));
 }
 
-/// Says which uses of a Rust enum variant the graph does not record, so an
-/// empty or short answer is not read as "nothing uses it".
-const VARIANT_USES_NOTE: &str = "Match patterns, struct-like constructions and unit values of \
-    a Rust enum variant are not tracked, so uses can be missing here. Search the text for the \
-    variant name to find them.";
+/// Keep the variant response envelope introduced in #118. An older index
+/// can still lack the edges, and syntax alone cannot recover every use.
+const VARIANT_USES_NOTE: &str = "Rust enum variant uses may be incomplete in older indexes, \
+    macro arguments or unqualified paths. Search the text for the variant name to verify.";
+
+fn is_rust_variant(node: &Node) -> bool {
+    node.kind == NodeKind::EnumVariant
+        && Path::new(&node.file_path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+}
 
 /// [`VARIANT_USES_NOTE`] when `nodes` holds a Rust enum variant.
 fn variant_uses_note(nodes: &[Node]) -> Option<&'static str> {
     nodes
         .iter()
-        .any(|n| n.kind == NodeKind::EnumVariant && n.file_path.ends_with(".rs"))
+        .any(is_rust_variant)
         .then_some(VARIANT_USES_NOTE)
 }
 
@@ -1636,7 +1642,11 @@ async fn add_labelled_call_references(
     let mut target_names = HashSet::new();
     for target_id in target_ids {
         if let Some(target) = cg.get_node(target_id).await? {
-            target_names.insert(target.name);
+            // Variant users are resolved `uses` edges. A call with the same
+            // leaf name may construct a different enum or invoke a function.
+            if !is_rust_variant(&target) {
+                target_names.insert(target.name);
+            }
         }
     }
     let target_ids: HashSet<&str> = target_ids.iter().map(String::as_str).collect();
